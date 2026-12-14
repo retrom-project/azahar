@@ -9,6 +9,9 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#endif
 
 #ifdef ENABLE_OPENGL
 #include "glad/glad.h"
@@ -966,7 +969,7 @@ bool retro_load_game_special(unsigned game_type, const struct retro_game_info* i
 /// so the pending count may not decrease monotonically. In practice games reach quiescent
 /// points between frames; the 5-second timeout (matching RunLoop's existing handler)
 /// covers the pathological case.
-static bool DrainAsyncOperations(Core::System& system) {
+static bool DrainAsyncOperations(Core::System& system, bool allow_emscripten_yield = false) {
     if (!system.KernelRunning() || !system.Kernel().AreAsyncOperationsPending()) {
         return true;
     }
@@ -974,12 +977,25 @@ static bool DrainAsyncOperations(Core::System& system) {
     emu_instance->emu_window->suppressPresentation = true;
     auto start = std::chrono::steady_clock::now();
 
-    while (system.Kernel().AreAsyncOperationsPending()) {
+    while (system.KernelRunning() && system.Kernel().AreAsyncOperationsPending()) {
         if (std::chrono::steady_clock::now() - start > std::chrono::seconds(5)) {
             LOG_ERROR(Frontend, "Timed out waiting for async operations to complete");
             emu_instance->emu_window->suppressPresentation = false;
             return false;
         }
+#ifdef __EMSCRIPTEN__
+        // Yield to the browser event loop when called from an Asyncify-capable
+        // main-loop callback (e.g. retro_unserialize) so pthread Range reads
+        // waiting on main-thread retromContentRead messages can complete.
+        if (allow_emscripten_yield) {
+            emscripten_sleep(1);
+            if (!system.KernelRunning() || !system.Kernel().AreAsyncOperationsPending()) {
+                break;
+            }
+        }
+#else
+        (void)allow_emscripten_yield;
+#endif
         auto result = system.RunLoop();
         if (result != Core::System::ResultStatus::Success) {
             emu_instance->emu_window->suppressPresentation = false;
@@ -991,6 +1007,16 @@ static bool DrainAsyncOperations(Core::System& system) {
     return true;
 }
 
+#ifdef __EMSCRIPTEN__
+extern "C" EMSCRIPTEN_KEEPALIVE int retrom_async_ops_pending(void) {
+    auto& system = Core::System::GetInstance();
+    return (system.IsPoweredOn() && system.KernelRunning() &&
+            system.Kernel().AreAsyncOperationsPending())
+               ? 1
+               : 0;
+}
+#endif
+
 std::optional<std::vector<u8>> savestate = {};
 
 size_t retro_serialize_size() {
@@ -998,7 +1024,7 @@ size_t retro_serialize_size() {
     if (!system.IsPoweredOn())
         return 0;
 
-    if (!DrainAsyncOperations(system)) {
+    if (!DrainAsyncOperations(system, false)) {
         savestate.reset();
         return 0;
     }
@@ -1028,7 +1054,7 @@ bool retro_unserialize(const void* data, size_t size) {
     if (!system.IsPoweredOn())
         return false;
 
-    if (!DrainAsyncOperations(system)) {
+    if (!DrainAsyncOperations(system, true)) {
         return false;
     }
 

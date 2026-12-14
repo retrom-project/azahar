@@ -9,13 +9,19 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
+REPO_ROOT = ROOT.parents[1]
 SPEC = importlib.util.spec_from_file_location("expose_asyncify", ROOT / "expose-content-io-asyncify.py")
 MOD = importlib.util.module_from_spec(SPEC)
 assert SPEC.loader is not None
 SPEC.loader.exec_module(MOD)
+PKG_SPEC = importlib.util.spec_from_file_location("azahar_package", ROOT / "package.py")
+PKG_MOD = importlib.util.module_from_spec(PKG_SPEC)
+assert PKG_SPEC.loader is not None
+PKG_SPEC.loader.exec_module(PKG_MOD)
 
 SAMPLE_JS = (
     b'var Module={};var ENVIRONMENT_IS_PTHREAD=false;var HEAP8,HEAPU8,HEAPU32;'
+    b'var _retrom_async_ops_pending;Module["_retrom_async_ops_pending"]=_retrom_async_ops_pending=()=>0;'
     b'function updateMemoryViews(){var b=wasmMemory.buffer;HEAP8=new Int8Array(b);Module["HEAPU8"]=HEAPU8=new Uint8Array(b);HEAPU32=new Uint32Array(b)}'
     b'function growMemViews(){if(wasmMemory.buffer!=HEAP8.buffer){updateMemoryViews()}}'
     b'var Asyncify={instrumentWasmImports(imports){var importPattern=/^(fd_read|fd_pread|invoke_.*|__asyncjs__.*)$/;},'
@@ -39,9 +45,41 @@ SAMPLE_JS = (
 
 class ExposeAsyncifyTests(unittest.TestCase):
     def test_rejects_missing_fd_read_or_fd_pread_or_stack_size(self) -> None:
-        for needle in (b"StackSize:65536,", b"fd_read|", b"fd_pread|", b'Module["HEAPU8"]=HEAPU8='):
+        for needle in (
+            b"StackSize:65536,",
+            b"fd_read|",
+            b"fd_pread|",
+            b'Module["HEAPU8"]=HEAPU8=',
+            b'Module["_retrom_async_ops_pending"]=',
+        ):
             with self.assertRaises(ValueError):
                 MOD.patch_payload(SAMPLE_JS.replace(needle, b""))
+
+    def test_verify_retrom_exports_checks_js_and_wasm_sections(self) -> None:
+        # Minimal valid WASM module with export section containing Xi, Yi, Zi, Wi.
+        export_entries = b"".join(
+            bytes([len(name)]) + name.encode("ascii") + b"\x00\x00"
+            for name in ("Xi", "Yi", "Zi", "Wi")
+        )
+        export_body = bytes([4]) + export_entries
+        wasm = b"\x00asm\x01\x00\x00\x00" + b"\x07" + bytes([len(export_body)]) + export_body
+        js = (
+            b'Module["_retrom_content_load_result"]=_retrom_content_load_result=wasmExports["Xi"];'
+            b'Module["_retrom_state_load_begin"]=_retrom_state_load_begin=wasmExports["Yi"];'
+            b'Module["_retrom_state_load_result"]=_retrom_state_load_result=wasmExports["Zi"];'
+            b'Module["_retrom_async_ops_pending"]=_retrom_async_ops_pending=wasmExports["Wi"];'
+        )
+        PKG_MOD.verify_retrom_exports(js, wasm)
+        with self.assertRaisesRegex(RuntimeError, "RETROM_JS_EXPORT_MISSING:_retrom_async_ops_pending"):
+            PKG_MOD.verify_retrom_exports(js.replace(b"_retrom_async_ops_pending", b"_other"), wasm)
+        with self.assertRaisesRegex(RuntimeError, "RETROM_WASM_EXPORT_MISSING:_retrom_async_ops_pending:ZZ"):
+            PKG_MOD.verify_retrom_exports(js.replace(b'wasmExports["Wi"]', b'wasmExports["ZZ"]'), wasm)
+
+    def test_link_mk_exports_retrom_async_ops_pending(self) -> None:
+        link_mk = (REPO_ROOT / ".github/retrom/link.mk").read_text(encoding="utf-8")
+        self.assertIn("_retrom_async_ops_pending", link_mk)
+        core_src = (REPO_ROOT / "src/citra_libretro/citra_libretro.cpp").read_text(encoding="utf-8")
+        self.assertIn("int retrom_async_ops_pending(void)", core_src)
 
     def test_main_thread_rewind_and_pthread_fd_read_and_fd_pread_bridge(self) -> None:
         patched = MOD.patch_payload(SAMPLE_JS).decode("utf-8")

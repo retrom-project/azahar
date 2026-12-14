@@ -9,8 +9,15 @@ Encrypted content returns -2, other rejected content -1, and accepted content 1.
 The host must not treat the EmulatorJS startup event as content acceptance.
 The owned state receipt is reset by `retrom_state_load_begin` and completed only by
 `retro_unserialize`; `retrom_state_load_result` returns 0, 1 or -1. The adapter waits
-for this result before entering RUNNING. Container builds pass the actual source
-revision explicitly so saved states never carry an unknown build revision.
+for this result before entering RUNNING. `retrom_async_ops_pending` returns 1 while
+the 3DS kernel has pending `RunAsync` operations (matching `DrainAsyncOperations()`)
+and 0 when quiescent, allowing the runtime host to drain pending async kernel work
+before pausing for state save/restore; on Emscripten, `retro_unserialize` also
+yields via `emscripten_sleep(1)` inside `DrainAsyncOperations()` if a new async
+operation is still in flight so pthread Range reads waiting on main-thread
+`retromContentRead` messages can complete instead of deadlocking. Container builds
+pass the actual source revision explicitly so saved states never carry an unknown
+build revision.
 
 On-demand range reads use a hybrid main-thread Asyncify + pthread `Atomics.wait`
 bridge: the linker sets `-s ASYNCIFY_STACK_SIZE=65536` and instruments both

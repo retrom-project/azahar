@@ -57,6 +57,8 @@ def patch_payload(payload: bytes) -> bytes:
         raise ValueError("EMULATORJS_RUNTIME_ASYNCIFY_FD_PREAD_MISSING")
     if b'Module["HEAPU8"]=HEAPU8=' not in payload:
         raise ValueError("EMULATORJS_RUNTIME_HEAPU8_MISSING")
+    if b'Module["_retrom_async_ops_pending"]=' not in payload:
+        raise ValueError("EMULATORJS_RUNTIME_ASYNC_OPS_PENDING_MISSING")
 
     payload = payload.replace(
         ASYNCIFY_MARKER,
