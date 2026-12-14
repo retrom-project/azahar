@@ -78,8 +78,19 @@ class ExposeAsyncifyTests(unittest.TestCase):
     def test_link_mk_exports_retrom_async_ops_pending(self) -> None:
         link_mk = (REPO_ROOT / ".github/retrom/link.mk").read_text(encoding="utf-8")
         self.assertIn("_retrom_async_ops_pending", link_mk)
+        self.assertIn("-s ASYNCIFY_REMOVE=", link_mk)
+        self.assertIn("InterpreterMainLoop*", link_mk)
+        self.assertIn("InterpreterTranslate*", link_mk)
+        self.assertNotIn("FileSys::*", link_mk)
+        self.assertNotIn("Loader::*", link_mk)
         core_src = (REPO_ROOT / "src/citra_libretro/citra_libretro.cpp").read_text(encoding="utf-8")
         self.assertIn("int retrom_async_ops_pending(void)", core_src)
+        self.assertIn("log_filter(Common::Log::Level::Info)", core_src)
+        romfs_src = (REPO_ROOT / "src/core/file_sys/romfs_reader.cpp").read_text(encoding="utf-8")
+        self.assertIn("cache_mutex", romfs_src)
+        self.assertIn("#ifdef __EMSCRIPTEN__", romfs_src)
+        log_src = (REPO_ROOT / "src/common/logging/backend.cpp").read_text(encoding="utf-8")
+        self.assertIn("CheckFilter(log_class, log_level)", log_src)
 
     def test_main_thread_rewind_and_pthread_fd_read_and_fd_pread_bridge(self) -> None:
         patched = MOD.patch_payload(SAMPLE_JS).decode("utf-8")

@@ -59,7 +59,11 @@
 
 class CitraLibRetro {
 public:
+#if defined(__EMSCRIPTEN__) && defined(NDEBUG)
+    CitraLibRetro() : log_filter(Common::Log::Level::Info) {}
+#else
     CitraLibRetro() : log_filter(Common::Log::Level::Debug) {}
+#endif
 
     Common::Log::Filter log_filter;
     std::unique_ptr<EmuWindow_LibRetro> emu_window;

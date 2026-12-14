@@ -22,12 +22,24 @@ build revision.
 On-demand range reads use a hybrid main-thread Asyncify + pthread `Atomics.wait`
 bridge: the linker sets `-s ASYNCIFY_STACK_SIZE=65536` and instruments both
 `wasi_snapshot_preview1.fd_read` and `wasi_snapshot_preview1.fd_pread`, while
-`.github/rpg-runtime/expose-content-io-asyncify.py` exposes
-`Module.retromContentIOAsyncify` / `Module.retromWhenAsyncifyDone`, installs a
-rewind-safe `doReadv` (with `growMemViews()` refresh), suppresses premature
-`MainLoop.resume()` while `Module.retromContentIOStartupPending` is set, and
-routes pthread `_fd_read`/`_fd_pread` calls through `Module.retromContentFdRead`
-/ `Module.retromContentFdPread` without deadlocking `proxyToMainThread`.
+`-s ASYNCIFY_REMOVE` strips Asyncify overhead from hot non-I/O emulation loops
+(ARM11 DynCom interpreter/translator, addressing modes, VFP, timing/memory,
+Pica/OpenGL/VideoCore, AudioCore/Teakra, kernel SVC/threads, and logging/fmt)
+while preserving full Asyncify coverage across `retro_load_game`, `Loader::*`,
+`FileSys::*`, `Z3DS`, and `retro_unserialize` (`boost::serialization`). Under
+`__EMSCRIPTEN__`, `DirectRomFSReader::CacheReady()` returns `false` and
+`DirectRomFSReader::ReadFile()` synchronizes `cache` access with `cache_mutex`
+(releasing the lock around `ReadAtBytes`) so gameplay RomFS reads always run on
+`RunAsync` pthreads without triggering main-thread Asyncify suspends. Emscripten
+release builds also set the libretro log filter to `Level::Info` with
+`logging_initialized = true` and pre-format filtering to prevent hot-loop
+`LOG_DEBUG` stderr spam. `.github/rpg-runtime/expose-content-io-asyncify.py`
+exposes `Module.retromContentIOAsyncify` / `Module.retromWhenAsyncifyDone`,
+installs a rewind-safe `doReadv` (with `growMemViews()` refresh), suppresses
+premature `MainLoop.resume()` while `Module.retromContentIOStartupPending` is
+set, and routes pthread `_fd_read`/`_fd_pread` calls through
+`Module.retromContentFdRead` / `Module.retromContentFdPread` without deadlocking
+`proxyToMainThread`.
 
 Build with Python 3, Git, Docker, a C compiler, Node.js, and 7-Zip installed.
 Emscripten is selected by immutable image digest in the candidate build script.
