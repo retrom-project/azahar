@@ -103,6 +103,14 @@ void OnConfigureEnvironment();
 /// @see retro_audio_sample_batch_t
 void SubmitAudio(const int16_t* data, size_t frames);
 
+#ifdef __EMSCRIPTEN__
+/// Flushes buffered audio frames to LibRetro at the top level of retro_run().
+void FlushAudio();
+
+/// Discards buffered audio frames across reset/unload/savestate transitions.
+void ClearAudioBuffer();
+#endif
+
 /// Checks to see if the frontend configuration has been updated.
 bool HasUpdatedConfig();
 

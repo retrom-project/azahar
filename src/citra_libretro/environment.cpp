@@ -2,7 +2,9 @@
 // Licensed under GPLv2 or any later version
 // Refer to the license.txt file included.
 
+#include <algorithm>
 #include <cstring>
+#include <vector>
 
 #include "audio_core/audio_types.h"
 #include "audio_core/libretro_sink.h"
@@ -26,6 +28,13 @@ static retro_audio_sample_batch_t audio_batch_cb;
 static retro_environment_t environ_cb;
 static retro_input_poll_t input_poll_cb;
 static retro_input_state_t input_state_cb;
+#ifdef __EMSCRIPTEN__
+// Buffer audio frames emitted during System::RunLoop() and flush them at the
+// top level of retro_run() so synchronous OpenAL al_get_buffer() -> retro_sleep(1)
+// never unwinds Asyncify through ASYNCIFY_REMOVE'd AudioCore/Teakra frames.
+static std::vector<int16_t> pending_audio_samples;
+static constexpr size_t max_pending_audio_frames = 32728 / 2;
+#endif
 
 } // namespace
 
@@ -236,8 +245,36 @@ void retro_get_system_info(struct retro_system_info* info) {
 }
 
 void LibRetro::SubmitAudio(const int16_t* data, size_t frames) {
+#ifdef __EMSCRIPTEN__
+    if (!data || frames == 0) {
+        return;
+    }
+    const size_t current_frames = pending_audio_samples.size() / 2;
+    if (current_frames >= max_pending_audio_frames) {
+        return;
+    }
+    const size_t take_frames = std::min(frames, max_pending_audio_frames - current_frames);
+    pending_audio_samples.insert(pending_audio_samples.end(), data, data + take_frames * 2);
+#else
     audio_batch_cb(data, frames);
+#endif
 }
+
+#ifdef __EMSCRIPTEN__
+void LibRetro::FlushAudio() {
+    if (!audio_batch_cb || pending_audio_samples.empty()) {
+        pending_audio_samples.clear();
+        return;
+    }
+    std::vector<int16_t> batch;
+    batch.swap(pending_audio_samples);
+    audio_batch_cb(batch.data(), batch.size() / 2);
+}
+
+void LibRetro::ClearAudioBuffer() {
+    pending_audio_samples.clear();
+}
+#endif
 
 void retro_set_audio_sample(retro_audio_sample_t cb) {
     // We don't need single audio sample callbacks.

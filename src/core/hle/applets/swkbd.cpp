@@ -72,7 +72,13 @@ Result SoftwareKeyboard::ReceiveParameterImpl(Service::APT::MessageParameter con
             // Let the frontend display error and get input again
             // The input will be sent for validation again on next Update().
             frontend_applet->ShowError(Common::UTF16BufferToUTF8(config.callback_msg));
+#ifdef __EMSCRIPTEN__
+            // Defer Asyncify keyboard prompt out of SVC/InterpreterMainLoop to the HLE applet
+            // Core::Timing update event.
+            pending_frontend_execute = true;
+#else
             frontend_applet->Execute(ToFrontendConfig(config));
+#endif
             return ResultSuccess;
 
         default:
@@ -102,12 +108,22 @@ Result SoftwareKeyboard::Start(Service::APT::MessageParameter const& parameter) 
     frontend_applet = system.GetSoftwareKeyboard();
     ASSERT(frontend_applet);
 
+#ifdef __EMSCRIPTEN__
+    pending_frontend_execute = true;
+#else
     frontend_applet->Execute(ToFrontendConfig(config));
+#endif
 
     return ResultSuccess;
 }
 
 void SoftwareKeyboard::Update() {
+#ifdef __EMSCRIPTEN__
+    if (pending_frontend_execute) {
+        pending_frontend_execute = false;
+        frontend_applet->Execute(ToFrontendConfig(config));
+    }
+#endif
     if (!frontend_applet->DataReady())
         return;
 

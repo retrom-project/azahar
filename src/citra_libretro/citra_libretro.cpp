@@ -100,6 +100,9 @@ void retro_deinit() {
     if (Core::System::GetInstance().IsPoweredOn()) {
         Core::System::GetInstance().Shutdown();
     }
+#ifdef __EMSCRIPTEN__
+    LibRetro::ClearAudioBuffer();
+#endif
 
     LibRetro::Input::Shutdown();
 
@@ -325,6 +328,9 @@ void retro_run() {
             LibRetro::DisplayMessage(msg.c_str());
         }
     }
+#ifdef __EMSCRIPTEN__
+    LibRetro::FlushAudio();
+#endif
 }
 
 static void setup_memory_maps() {
@@ -849,6 +855,9 @@ static void context_destroy() {
 void retro_reset() {
     LOG_DEBUG(Frontend, "retro_reset");
     Core::System::GetInstance().Shutdown();
+#ifdef __EMSCRIPTEN__
+    LibRetro::ClearAudioBuffer();
+#endif
     emu_instance->game_loaded = do_load_game();
 }
 
@@ -946,6 +955,9 @@ bool retro_load_game(const struct retro_game_info* info) {
 void retro_unload_game() {
     LOG_DEBUG(Frontend, "Unloading game...");
     Core::System::GetInstance().Shutdown();
+#ifdef __EMSCRIPTEN__
+    LibRetro::ClearAudioBuffer();
+#endif
 }
 
 unsigned retro_get_region() {
@@ -985,6 +997,9 @@ static bool DrainAsyncOperations(Core::System& system, bool allow_emscripten_yie
         if (std::chrono::steady_clock::now() - start > std::chrono::seconds(5)) {
             LOG_ERROR(Frontend, "Timed out waiting for async operations to complete");
             emu_instance->emu_window->suppressPresentation = false;
+#ifdef __EMSCRIPTEN__
+            LibRetro::ClearAudioBuffer();
+#endif
             return false;
         }
 #ifdef __EMSCRIPTEN__
@@ -1003,11 +1018,17 @@ static bool DrainAsyncOperations(Core::System& system, bool allow_emscripten_yie
         auto result = system.RunLoop();
         if (result != Core::System::ResultStatus::Success) {
             emu_instance->emu_window->suppressPresentation = false;
+#ifdef __EMSCRIPTEN__
+            LibRetro::ClearAudioBuffer();
+#endif
             return false;
         }
     }
 
     emu_instance->emu_window->suppressPresentation = false;
+#ifdef __EMSCRIPTEN__
+    LibRetro::ClearAudioBuffer();
+#endif
     return true;
 }
 
@@ -1064,7 +1085,11 @@ bool retro_unserialize(const void* data, size_t size) {
 
     std::vector<u8> buffer(static_cast<const u8*>(data), static_cast<const u8*>(data) + size);
     try {
-        return system.LoadStateBuffer(std::move(buffer));
+        bool ok = system.LoadStateBuffer(std::move(buffer));
+#ifdef __EMSCRIPTEN__
+        LibRetro::ClearAudioBuffer();
+#endif
+        return ok;
     } catch (const std::exception& e) {
         LOG_ERROR(Frontend, "Error loading state: {}", e.what());
         return false;

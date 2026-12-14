@@ -22,11 +22,19 @@ build revision.
 On-demand range reads use a hybrid main-thread Asyncify + pthread `Atomics.wait`
 bridge: the linker sets `-s ASYNCIFY_STACK_SIZE=65536` and instruments both
 `wasi_snapshot_preview1.fd_read` and `wasi_snapshot_preview1.fd_pread`, while
-`-s ASYNCIFY_REMOVE` strips Asyncify overhead from hot non-I/O emulation loops
-(ARM11 DynCom interpreter/translator, addressing modes, VFP, timing/memory,
-Pica/OpenGL/VideoCore, AudioCore/Teakra, kernel SVC/threads, and logging/fmt)
-while preserving full Asyncify coverage across `retro_load_game`, `Loader::*`,
-`FileSys::*`, `Z3DS`, and `retro_unserialize` (`boost::serialization`). Under
+`-s ASYNCIFY_REMOVE` strips Asyncify overhead from pure hot non-I/O emulation
+loops (ARM11 DynCom interpreter/translator, addressing modes, VFP,
+`Memory::MemorySystem`, `Pica`, `AudioCore`/`Teakra`, and logging/fmt) while
+preserving full Asyncify coverage across `Core::Timing`, `VideoCore`/`OpenGL`
+(`SwapBuffers` / `video_frame_delay`), `Kernel`/`Service`, `retro_load_game`,
+`Loader::*`, `FileSys::*`, `Z3DS`, and `retro_unserialize`
+(`boost::serialization`). On Emscripten, `LibRetro::SubmitAudio()` buffers
+emitted audio frames during `System::RunLoop()` and `LibRetro::FlushAudio()`
+submits `audio_batch_cb` at the top level of `retro_run()` after `RunLoop()`
+returns, so synchronous OpenAL `al_get_buffer()` → `retro_sleep(1)` never
+unwinds Asyncify through excluded `AudioCore`/`Teakra` frames; `SoftwareKeyboard`
+also defers `frontend_applet->Execute()` to `Update()` so `EmulatorJSShowKeyboard`
+runs on the `Core::Timing` applet event outside `InterpreterMainLoop`. Under
 `__EMSCRIPTEN__`, `DirectRomFSReader::CacheReady()` returns `false` and
 `DirectRomFSReader::ReadFile()` synchronizes `cache` access with `cache_mutex`
 (releasing the lock around `ReadAtBytes`) so gameplay RomFS reads always run on
