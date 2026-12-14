@@ -12,6 +12,16 @@ The owned state receipt is reset by `retrom_state_load_begin` and completed only
 for this result before entering RUNNING. Container builds pass the actual source
 revision explicitly so saved states never carry an unknown build revision.
 
+On-demand range reads use a hybrid main-thread Asyncify + pthread `Atomics.wait`
+bridge: the linker sets `-s ASYNCIFY_STACK_SIZE=65536` and instruments both
+`wasi_snapshot_preview1.fd_read` and `wasi_snapshot_preview1.fd_pread`, while
+`.github/rpg-runtime/expose-content-io-asyncify.py` exposes
+`Module.retromContentIOAsyncify` / `Module.retromWhenAsyncifyDone`, installs a
+rewind-safe `doReadv` (with `growMemViews()` refresh), suppresses premature
+`MainLoop.resume()` while `Module.retromContentIOStartupPending` is set, and
+routes pthread `_fd_read`/`_fd_pread` calls through `Module.retromContentFdRead`
+/ `Module.retromContentFdPread` without deadlocking `proxyToMainThread`.
+
 Build with Python 3, Git, Docker, a C compiler, Node.js, and 7-Zip installed.
 Emscripten is selected by immutable image digest in the candidate build script.
 Azahar also requires CMake 3.26 or newer; CI uses 3.31.6. Set

@@ -26,6 +26,8 @@ with tempfile.TemporaryDirectory(dir=root / ".cache", prefix="package-") as temp
     stage = Path(temporary)
     for name in ("azahar_libretro.js", "azahar_libretro.wasm"):
         shutil.copyfile(build / name, stage / name)
+    subprocess.run([sys.executable, str(root / ".github/rpg-runtime/expose-content-io-asyncify.py"),
+                    str(stage / "azahar_libretro.js")], check=True)
     (stage / "build.json").write_text(json.dumps({"minimumEJSVersion": "4.3.0", "version": "retrom-content-result-v1"}) + "\n")
     shutil.copyfile(root / "config/core.json", stage / "core.json")
     (stage / "license.txt").write_bytes(notices)

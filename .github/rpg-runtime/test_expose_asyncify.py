@@ -1,0 +1,203 @@
+"""Unit tests for expose-content-io-asyncify.py hybrid main-thread Asyncify + pthread bridge."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import subprocess
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+SPEC = importlib.util.spec_from_file_location("expose_asyncify", ROOT / "expose-content-io-asyncify.py")
+MOD = importlib.util.module_from_spec(SPEC)
+assert SPEC.loader is not None
+SPEC.loader.exec_module(MOD)
+
+SAMPLE_JS = (
+    b'var Module={};var ENVIRONMENT_IS_PTHREAD=false;var HEAP8,HEAPU8,HEAPU32;'
+    b'function updateMemoryViews(){var b=wasmMemory.buffer;HEAP8=new Int8Array(b);Module["HEAPU8"]=HEAPU8=new Uint8Array(b);HEAPU32=new Uint32Array(b)}'
+    b'function growMemViews(){if(wasmMemory.buffer!=HEAP8.buffer){updateMemoryViews()}}'
+    b'var Asyncify={instrumentWasmImports(imports){var importPattern=/^(fd_read|fd_pread|invoke_.*|__asyncjs__.*)$/;},'
+    b'State:{Normal:0,Unwinding:1,Rewinding:2,Disabled:3},state:0,StackSize:65536,currData:null,'
+    b'whenDone(){return Promise.resolve("done")},'
+    b'resumeMain(){if(typeof MainLoop!="undefined"&&MainLoop.func){MainLoop.resume()}}};'
+    b'var doReadv=(stream,iov,iovcnt,offset)=>{var ret=0;for(var i=0;i<iovcnt;i++){'
+    b'var ptr=(growMemViews(),HEAPU32)[iov>>>2>>>0];var len=(growMemViews(),HEAPU32)[iov+4>>>2>>>0];iov+=8;'
+    b'var curr=FS.read(stream,(growMemViews(),HEAP8),ptr,len,offset);if(curr<0)return-1;ret+=curr;'
+    b'if(curr<len)break;if(typeof offset!="undefined"){offset+=curr}}return ret};'
+    b'function _fd_pread(fd,iov,iovcnt,offset,pnum){if(ENVIRONMENT_IS_PTHREAD)return proxyToMainThread(82,0,1,fd,iov,iovcnt,offset,pnum);'
+    b'iov>>>=0;iovcnt>>>=0;offset=bigintToI53Checked(offset);pnum>>>=0;try{if(isNaN(offset))return 61;'
+    b'var stream=SYSCALLS.getStreamFromFD(fd);var num=doReadv(stream,iov,iovcnt,offset);'
+    b'(growMemViews(),HEAPU32)[pnum>>>2>>>0]=num;return 0}catch(e){return 29}}'
+    b'function _fd_read(fd,iov,iovcnt,pnum){if(ENVIRONMENT_IS_PTHREAD)return proxyToMainThread(83,0,1,fd,iov,iovcnt,pnum);'
+    b'iov>>>=0;iovcnt>>>=0;pnum>>>=0;try{var stream=SYSCALLS.getStreamFromFD(fd);var num=doReadv(stream,iov,iovcnt);'
+    b'(growMemViews(),HEAPU32)[pnum>>>2>>>0]=num;return 0}catch(e){return 29}}'
+    b'function dispatchWorkerMessage(d){var cmd=d.cmd;if(d.targetThread&&d.targetThread!=_pthread_self()){return "forwarded"}return "other"}'
+)
+
+
+class ExposeAsyncifyTests(unittest.TestCase):
+    def test_rejects_missing_fd_read_or_fd_pread_or_stack_size(self) -> None:
+        for needle in (b"StackSize:65536,", b"fd_read|", b"fd_pread|", b'Module["HEAPU8"]=HEAPU8='):
+            with self.assertRaises(ValueError):
+                MOD.patch_payload(SAMPLE_JS.replace(needle, b""))
+
+    def test_main_thread_rewind_and_pthread_fd_read_and_fd_pread_bridge(self) -> None:
+        patched = MOD.patch_payload(SAMPLE_JS).decode("utf-8")
+        self.assertIn('Module["retromContentIOAsyncify"]=()=>Asyncify;', patched)
+        self.assertIn('Module["retromWhenAsyncifyDone"]=()=>Asyncify.currData?Asyncify.whenDone():Promise.resolve();', patched)
+        self.assertIn('!Module.retromContentIOStartupPending', patched)
+
+        script = r"""
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+const patched = process.argv[1];
+const sab = new SharedArrayBuffer(512);
+const wasmMemory = { buffer: sab };
+let resumed = 0;
+const MainLoop = { func: () => {}, resume() { resumed++; } };
+const streams = { 3: { position: 100 } };
+const FS = { streams, read: null };
+const SYSCALLS = { getStreamFromFD(fd) { return streams[fd]; } };
+const bigintToI53Checked = (v) => Number(v);
+const _pthread_self = () => 1;
+const err = (e) => { throw e; };
+const posted = [];
+const postMessage = (msg) => {
+  posted.push(msg);
+  // Immediately satisfy worker control block as if main thread answered synchronously for pthread test.
+  const c = new Int32Array(msg.control);
+  Atomics.store(c, 1, 0);
+  Atomics.store(c, 0, 1);
+};
+const ctx = vm.createContext({
+  SharedArrayBuffer, Int32Array, Int8Array, Uint8Array, Uint32Array, BigInt, Number, Promise, Atomics,
+  wasmMemory, MainLoop, FS, SYSCALLS, bigintToI53Checked, _pthread_self, err, postMessage,
+  proxyToMainThread() { throw new Error("should not call proxyToMainThread"); },
+});
+vm.runInContext(patched + "\nupdateMemoryViews();\n", ctx);
+
+// 1. Exposure + MainLoop startup suppression
+assert.strictEqual(ctx.Module.retromContentIOAsyncify(), ctx.Asyncify);
+ctx.Module.retromContentIOStartupPending = true;
+ctx.Asyncify.resumeMain();
+assert.strictEqual(resumed, 0);
+ctx.Module.retromContentIOStartupPending = false;
+ctx.Asyncify.resumeMain();
+assert.strictEqual(resumed, 1);
+
+// 2. Main-thread multi-iovec unwind + rewind with interleaved sync MEMFS read + growMemViews
+ctx.HEAPU32[0] = 64; ctx.HEAPU32[1] = 4;
+ctx.HEAPU32[2] = 80; ctx.HEAPU32[3] = 8;
+streams[4] = { position: 0 };
+let call = 0;
+ctx.FS.read = (s, buf, ptr, len, off) => {
+  if (s === streams[4]) { s.position += len; return len; }
+  call++;
+  if (call === 1) { s.position += 4; return 4; }
+  if (call === 2) { ctx.Asyncify.state = ctx.Asyncify.State.Unwinding; s.position += 99; return 99; }
+  assert.strictEqual(ptr, 80);
+  assert.strictEqual(len, 8);
+  assert.strictEqual(s.position, 104);
+  assert.strictEqual(buf.buffer, ctx.wasmMemory.buffer);
+  ctx.Asyncify.state = ctx.Asyncify.State.Normal;
+  s.position += 8;
+  return 8;
+};
+assert.strictEqual(ctx.doReadv(streams[3], 0, 2), 0);
+assert.strictEqual(streams[3].position, 104);
+// While main thread is sleeping (currData != null), an interleaved sync MEMFS read must NOT clobber retromReadvState!
+ctx.Asyncify.currData = 12345;
+ctx.Asyncify.state = ctx.Asyncify.State.Normal;
+assert.strictEqual(ctx.doReadv(streams[4], 0, 1), 4);
+assert.strictEqual(streams[4].position, 4);
+// Simulate wasmMemory growth before rewind
+const grown = new SharedArrayBuffer(1024);
+new Uint8Array(grown).set(new Uint8Array(sab));
+ctx.wasmMemory.buffer = grown;
+ctx.Asyncify.state = ctx.Asyncify.State.Rewinding;
+assert.strictEqual(ctx.doReadv(streams[3], 0, 2), 12);
+ctx.Asyncify.currData = null;
+assert.strictEqual(streams[3].position, 112);
+
+// 3. Explicit-offset (fd_pread) multi-iovec unwind + rewind preserves stream.position
+let pCall = 0;
+ctx.FS.read = (s, _buf, ptr, len, off) => {
+  pCall++;
+  if (pCall === 1) { assert.strictEqual(off, 4096); return 4; }
+  if (pCall === 2) { assert.strictEqual(off, 4100); ctx.Asyncify.state = ctx.Asyncify.State.Unwinding; return 77; }
+  assert.strictEqual(off, 4100);
+  ctx.Asyncify.state = ctx.Asyncify.State.Normal;
+  return 8;
+};
+assert.strictEqual(ctx.doReadv(streams[3], 0, 2, 4096), 0);
+assert.strictEqual(streams[3].position, 112);
+ctx.Asyncify.state = ctx.Asyncify.State.Rewinding;
+assert.strictEqual(ctx.doReadv(streams[3], 0, 2, 4096), 12);
+assert.strictEqual(streams[3].position, 112);
+
+// 4. Pthread _fd_read and _fd_pread post retromContentRead without calling proxyToMainThread
+ctx.ENVIRONMENT_IS_PTHREAD = true;
+assert.strictEqual(ctx._fd_read(3, 0, 1, 128), 0);
+assert.strictEqual(ctx._fd_pread(3, 0, 1, 8192n, 132), 0);
+assert.strictEqual(posted.length, 2);
+assert.strictEqual(posted[0].cmd, "retromContentRead");
+assert.strictEqual(posted[0].offset, undefined);
+assert.strictEqual(posted[1].cmd, "retromContentRead");
+assert.strictEqual(posted[1].offset, 8192);
+
+// 5. Main-thread worker.onmessage dispatches retromContentFdPread (stateless) & retromContentFdRead & fallback
+ctx.ENVIRONMENT_IS_PTHREAD = false;
+const preadCalls = [];
+const readCalls = [];
+ctx.Module.retromContentFdPread = async (fd, iov, iovcnt, offset, pnum) => {
+  preadCalls.push({ fd, iov, iovcnt, offset, pnum });
+  return 0;
+};
+ctx.Module.retromContentFdRead = async (fd, iov, iovcnt, pnum) => {
+  readCalls.push({ fd, iov, iovcnt, pnum });
+  return 0;
+};
+(async () => {
+  const c1 = new SharedArrayBuffer(8);
+  ctx.dispatchWorkerMessage({ cmd: "retromContentRead", fd: 3, iov: 0, iovcnt: 1, offset: 8192, pnum: 132, control: c1 });
+  const c2 = new SharedArrayBuffer(8);
+  ctx.dispatchWorkerMessage({ cmd: "retromContentRead", fd: 3, iov: 0, iovcnt: 1, pnum: 128, control: c2 });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.strictEqual(Atomics.load(new Int32Array(c1), 0), 1);
+  assert.strictEqual(Atomics.load(new Int32Array(c1), 1), 0);
+  assert.strictEqual(Atomics.load(new Int32Array(c2), 0), 1);
+  assert.strictEqual(Atomics.load(new Int32Array(c2), 1), 0);
+  assert.deepStrictEqual(preadCalls, [{ fd: 3, iov: 0, iovcnt: 1, offset: 8192, pnum: 132 }]);
+  assert.deepStrictEqual(readCalls, [{ fd: 3, iov: 0, iovcnt: 1, pnum: 128 }]);
+  // Fallback when retromContentFdPread is unset serializes concurrent preads without racing stream.position
+  delete ctx.Module.retromContentFdPread;
+  streams[3].position = 321;
+  const fallbackSeenPositions = [];
+  ctx.Module.retromContentFdRead = async (fd, iov, iovcnt, pnum) => {
+    const startPos = streams[fd].position;
+    await new Promise((r) => setTimeout(r, 15));
+    assert.strictEqual(streams[fd].position, startPos, "concurrent pread raced stream.position");
+    fallbackSeenPositions.push(startPos);
+    streams[fd].position += 16;
+    return 0;
+  };
+  const c3 = new SharedArrayBuffer(8);
+  const c4 = new SharedArrayBuffer(8);
+  ctx.dispatchWorkerMessage({ cmd: "retromContentRead", fd: 3, iov: 0, iovcnt: 1, offset: 4096, pnum: 132, control: c3 });
+  ctx.dispatchWorkerMessage({ cmd: "retromContentRead", fd: 3, iov: 0, iovcnt: 1, offset: 8192, pnum: 132, control: c4 });
+  await new Promise((r) => setTimeout(r, 80));
+  assert.strictEqual(Atomics.load(new Int32Array(c3), 0), 1);
+  assert.strictEqual(Atomics.load(new Int32Array(c4), 0), 1);
+  assert.deepStrictEqual(fallbackSeenPositions, [4096, 8192]);
+  assert.strictEqual(streams[3].position, 321);
+  console.log(JSON.stringify({ ok: true }));
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+        proc = subprocess.run(["node", "-e", script, patched], capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(proc.stdout.strip()), {"ok": True})
+
+
+if __name__ == "__main__":
+    unittest.main()
