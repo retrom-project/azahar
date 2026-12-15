@@ -61,6 +61,13 @@ private:
     OGLProgram d24s8_to_rgba8;
     OGLProgram rgba4_to_rgb5a1;
 
+#if defined(__EMSCRIPTEN__)
+    GLint d24s8_tex_scale_loc{-1};
+    GLint d24s8_tex_offset_loc{-1};
+    GLint rgba4_tex_scale_loc{-1};
+    GLint rgba4_tex_offset_loc{-1};
+#endif
+
     OGLTexture temp_tex;
     VideoCore::Extent temp_extent{};
     bool use_texture_view{true};
