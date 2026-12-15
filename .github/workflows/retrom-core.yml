@@ -1,11 +1,9 @@
 name: Retrom Core Quality and Release
 on:
   pull_request:
-    branches: [retrom/g62cfcfb5e488]
+    branches: ["retrom/g62cfcfb5e488"]
   push:
-    branches: [retrom/g62cfcfb5e488, 'feat/**', 'fix/**', 'build/**']
-    tags: [retrom-core-g62cfcfb5e488-r*]
-  workflow_dispatch:
+    tags: ["retrom-core-g62cfcfb5e488-r*"]
 permissions:
   contents: read
 jobs:
