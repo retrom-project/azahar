@@ -580,13 +580,6 @@ void PicaCore::LoadVertices(bool is_indexed) {
     const u16* index_address_16 = reinterpret_cast<const u16*>(index_address_8);
     const bool index_u16 = index_info.format != 0;
 
-    // Simple circular-replacement vertex cache
-    const std::size_t VERTEX_CACHE_SIZE = 64;
-    std::array<bool, VERTEX_CACHE_SIZE> vertex_cache_valid{};
-    std::array<u16, VERTEX_CACHE_SIZE> vertex_cache_ids;
-    std::array<AttributeBuffer, VERTEX_CACHE_SIZE> vertex_cache;
-    u32 vertex_cache_pos = 0;
-
     // Compile the vertex shader for this batch.
     ShaderUnit shader_unit;
     AttributeBuffer vs_output;
@@ -597,7 +590,75 @@ void PicaCore::LoadVertices(bool is_indexed) {
     geometry_pipeline.Setup(shader_engine.get());
     ASSERT(!geometry_pipeline.NeedIndexInput() || is_indexed);
 
-    for (u32 index = 0; index < pipeline.num_vertices; ++index) {
+    const u32 num_vertices = pipeline.num_vertices;
+    if (!geometry_pipeline.HasBackend()) [[likely]] {
+        // Direct fast path without geometry shader: O(1) direct-mapped OutputVertex cache
+        // and inline primitive assembly avoiding std::function indirection per vertex.
+        constexpr u32 CACHE_SIZE = 256;
+        constexpr u32 CACHE_MASK = CACHE_SIZE - 1;
+        std::array<u32, CACHE_SIZE> cache_ids;
+        std::array<OutputVertex, CACHE_SIZE> cache_vertices;
+        if (is_indexed) {
+            cache_ids.fill(0xFFFFFFFFu);
+        }
+
+        const auto add_triangle = [this](const OutputVertex& v0, const OutputVertex& v1,
+                                         const OutputVertex& v2) {
+            rasterizer->AddTriangle(v0, v1, v2);
+        };
+        const auto& vs_regs = regs.internal.vs;
+        const auto& rast_regs = regs.internal.rasterizer;
+        const bool has_debug = debug_context != nullptr;
+        AttributeBuffer input;
+
+        for (u32 index = 0; index < num_vertices; ++index) {
+            const u32 vertex = is_indexed
+                                   ? (index_u16 ? index_address_16[index] : index_address_8[index])
+                                   : (index + pipeline.vertex_offset);
+
+            if (is_indexed) {
+                const u32 slot = vertex & CACHE_MASK;
+                if (cache_ids[slot] == vertex) {
+                    primitive_assembler.SubmitVertexFast(cache_vertices[slot], add_triangle);
+                    continue;
+                }
+                loader.LoadVertex(base_address, index, vertex, input, input_default_attributes);
+                if (has_debug) [[unlikely]] {
+                    debug_context->OnEvent(DebugContext::Event::VertexShaderInvocation,
+                                           std::addressof(input));
+                }
+                shader_unit.LoadInput(vs_regs, input);
+                shader_engine->Run(vs_setup, shader_unit);
+                shader_unit.WriteOutput(vs_regs, vs_output);
+                cache_ids[slot] = vertex;
+                cache_vertices[slot] = OutputVertex(rast_regs, vs_output);
+                primitive_assembler.SubmitVertexFast(cache_vertices[slot], add_triangle);
+            } else {
+                loader.LoadVertex(base_address, index, vertex, input, input_default_attributes);
+                if (has_debug) [[unlikely]] {
+                    debug_context->OnEvent(DebugContext::Event::VertexShaderInvocation,
+                                           std::addressof(input));
+                }
+                shader_unit.LoadInput(vs_regs, input);
+                shader_engine->Run(vs_setup, shader_unit);
+                shader_unit.WriteOutput(vs_regs, vs_output);
+                const OutputVertex out_vertex(rast_regs, vs_output);
+                primitive_assembler.SubmitVertexFast(out_vertex, add_triangle);
+            }
+        }
+        return;
+    }
+
+    // Geometry shader path: cache AttributeBuffer outputs for GS input.
+    constexpr u32 VERTEX_CACHE_SIZE = 64;
+    constexpr u32 VERTEX_CACHE_MASK = VERTEX_CACHE_SIZE - 1;
+    std::array<u32, VERTEX_CACHE_SIZE> vertex_cache_ids;
+    std::array<AttributeBuffer, VERTEX_CACHE_SIZE> vertex_cache;
+    if (is_indexed) {
+        vertex_cache_ids.fill(0xFFFFFFFFu);
+    }
+
+    for (u32 index = 0; index < num_vertices; ++index) {
         // Indexed rendering doesn't use the start offset
         const u32 vertex = is_indexed
                                ? (index_u16 ? index_address_16[index] : index_address_8[index])
@@ -610,12 +671,10 @@ void PicaCore::LoadVertices(bool is_indexed) {
                 continue;
             }
 
-            for (u32 i = 0; i < VERTEX_CACHE_SIZE; ++i) {
-                if (vertex_cache_valid[i] && vertex == vertex_cache_ids[i]) {
-                    vs_output = vertex_cache[i];
-                    vertex_cache_hit = true;
-                    break;
-                }
+            const u32 slot = vertex & VERTEX_CACHE_MASK;
+            if (vertex_cache_ids[slot] == vertex) {
+                vs_output = vertex_cache[slot];
+                vertex_cache_hit = true;
             }
         }
 
@@ -637,10 +696,9 @@ void PicaCore::LoadVertices(bool is_indexed) {
 
             // Cache the vertex when doing indexed rendering.
             if (is_indexed) {
-                vertex_cache[vertex_cache_pos] = vs_output;
-                vertex_cache_valid[vertex_cache_pos] = true;
-                vertex_cache_ids[vertex_cache_pos] = vertex;
-                vertex_cache_pos = (vertex_cache_pos + 1) % VERTEX_CACHE_SIZE;
+                const u32 slot = vertex & VERTEX_CACHE_MASK;
+                vertex_cache[slot] = vs_output;
+                vertex_cache_ids[slot] = vertex;
             }
         }
 

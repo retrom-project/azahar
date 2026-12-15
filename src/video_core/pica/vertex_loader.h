@@ -23,11 +23,17 @@ public:
                     AttributeBuffer& input_default_attributes) const;
 
     template <typename T>
-    void LoadAttribute(PAddr source_addr, u32 attrib, AttributeBuffer& out) const {
-        const T* data = reinterpret_cast<const T*>(memory.GetPhysicalPointer(source_addr));
-        for (u32 comp = 0; comp < vertex_attribute_elements[attrib]; ++comp) {
-            out[attrib][comp] = f24::FromFloat32(data[comp]);
+    void LoadAttributeFromPtr(const u8* ptr, u32 attrib, AttributeBuffer& out) const {
+        const T* data = reinterpret_cast<const T*>(ptr);
+        const u32 count = vertex_attribute_elements[attrib];
+        for (u32 comp = 0; comp < count; ++comp) {
+            out[attrib][comp] = f24::FromFloat32(static_cast<float>(data[comp]));
         }
+    }
+
+    template <typename T>
+    void LoadAttribute(PAddr source_addr, u32 attrib, AttributeBuffer& out) const {
+        LoadAttributeFromPtr<T>(memory.GetPhysicalPointer(source_addr), attrib, out);
     }
 
     int GetNumTotalAttributes() const {
@@ -36,6 +42,8 @@ public:
 
 private:
     Memory::MemorySystem& memory;
+    PAddr cached_base_address = 0;
+    std::array<const u8*, 16> vertex_attribute_ptrs{};
     std::array<u32, 16> vertex_attribute_sources;
     std::array<u32, 16> vertex_attribute_strides{};
     std::array<PipelineRegs::VertexAttributeFormat, 16> vertex_attribute_formats;

@@ -32,6 +32,45 @@ struct PrimitiveAssembler {
      */
     void SubmitVertex(const OutputVertex& vtx, const TriangleHandler& triangle_handler);
 
+    template <typename Fn>
+    void SubmitVertexFast(const OutputVertex& vtx, Fn&& triangle_handler) {
+        switch (topology) {
+        case PipelineRegs::TriangleTopology::List:
+        case PipelineRegs::TriangleTopology::Shader:
+            if (buffer_index < 2) {
+                buffer[buffer_index++] = vtx;
+            } else {
+                buffer_index = 0;
+                if (topology == PipelineRegs::TriangleTopology::Shader && winding) {
+                    triangle_handler(buffer[1], buffer[0], vtx);
+                    winding = false;
+                } else {
+                    triangle_handler(buffer[0], buffer[1], vtx);
+                }
+            }
+            break;
+
+        case PipelineRegs::TriangleTopology::Strip:
+        case PipelineRegs::TriangleTopology::Fan:
+            if (strip_ready) {
+                triangle_handler(buffer[0], buffer[1], vtx);
+            }
+
+            buffer[buffer_index] = vtx;
+            strip_ready |= (buffer_index == 1);
+
+            if (topology == PipelineRegs::TriangleTopology::Strip) {
+                buffer_index = !buffer_index;
+            } else if (topology == PipelineRegs::TriangleTopology::Fan) {
+                buffer_index = 1;
+            }
+            break;
+
+        default:
+            break;
+        }
+    }
+
     /**
      * Invert the vertex order of the next triangle. Called by geometry shader emitter.
      * This only takes effect for TriangleTopology::Shader.

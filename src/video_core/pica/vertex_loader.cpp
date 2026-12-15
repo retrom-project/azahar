@@ -57,12 +57,21 @@ VertexLoader::VertexLoader(Memory::MemorySystem& memory_, const PipelineRegs& re
             }
         }
     }
+    cached_base_address = attribute_config.GetPhysicalBaseAddress();
+    for (s32 i = 0; i < num_total_attributes; ++i) {
+        if (!vertex_attribute_is_default[i] && vertex_attribute_elements[i] > 0 &&
+            vertex_attribute_sources[i] != 0xdeadbeef) {
+            vertex_attribute_ptrs[i] =
+                memory.GetPhysicalPointer(cached_base_address + vertex_attribute_sources[i]);
+        }
+    }
 }
 
 VertexLoader::~VertexLoader() = default;
 
 void VertexLoader::LoadVertex(PAddr base_address, u32 index, u32 vertex, AttributeBuffer& input,
                               AttributeBuffer& input_default_attributes) const {
+    const bool use_cached_ptrs = (base_address == cached_base_address);
     for (s32 i = 0; i < num_total_attributes; ++i) {
         // Load the default attribute if we're configured to do so
         if (vertex_attribute_is_default[i]) {
@@ -73,34 +82,38 @@ void VertexLoader::LoadVertex(PAddr base_address, u32 index, u32 vertex, Attribu
         // TODO(yuriks): In this case, no data gets loaded and the vertex
         // remains with the last value it had. This isn't currently maintained
         // as global state, however, and so won't work in Citra yet.
-        if (vertex_attribute_elements[i] == 0) {
+        const u32 num_elements = vertex_attribute_elements[i];
+        if (num_elements == 0) {
             LOG_ERROR(HW_GPU, "Vertex retension unimplemented");
             continue;
         }
 
         // Load per-vertex data from the loader arrays
-        const PAddr source_addr =
-            base_address + vertex_attribute_sources[i] + vertex_attribute_strides[i] * vertex;
+        const u8* ptr = (use_cached_ptrs && vertex_attribute_ptrs[i])
+                            ? (vertex_attribute_ptrs[i] +
+                               static_cast<std::size_t>(vertex_attribute_strides[i]) * vertex)
+                            : memory.GetPhysicalPointer(base_address + vertex_attribute_sources[i] +
+                                                        vertex_attribute_strides[i] * vertex);
 
         switch (vertex_attribute_formats[i]) {
         case PipelineRegs::VertexAttributeFormat::BYTE:
-            LoadAttribute<s8>(source_addr, i, input);
+            LoadAttributeFromPtr<s8>(ptr, i, input);
             break;
         case PipelineRegs::VertexAttributeFormat::UBYTE:
-            LoadAttribute<u8>(source_addr, i, input);
+            LoadAttributeFromPtr<u8>(ptr, i, input);
             break;
         case PipelineRegs::VertexAttributeFormat::SHORT:
-            LoadAttribute<s16>(source_addr, i, input);
+            LoadAttributeFromPtr<s16>(ptr, i, input);
             break;
         case PipelineRegs::VertexAttributeFormat::FLOAT:
-            LoadAttribute<f32>(source_addr, i, input);
+            LoadAttributeFromPtr<f32>(ptr, i, input);
             break;
         }
 
         // Default attribute values set if array elements have < 4 components. This
         // is *not* carried over from the default attribute settings even if they're
         // enabled for this attribute.
-        for (u32 comp = vertex_attribute_elements[i]; comp < 4; comp++) {
+        for (u32 comp = num_elements; comp < 4; comp++) {
             input[i][comp] = comp == 3 ? f24::One() : f24::Zero();
         }
     }
