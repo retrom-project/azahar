@@ -40,6 +40,22 @@ SAMPLE_JS = (
     b'iov>>>=0;iovcnt>>>=0;pnum>>>=0;try{var stream=SYSCALLS.getStreamFromFD(fd);var num=doReadv(stream,iov,iovcnt);'
     b'(growMemViews(),HEAPU32)[pnum>>>2>>>0]=num;return 0}catch(e){return 29}}'
     b'function dispatchWorkerMessage(d){var cmd=d.cmd;if(d.targetThread&&d.targetThread!=_pthread_self()){return "forwarded"}return "other"}'
+    b'var AL={buffers:{0:{id:0,audioBuf:null},1:{id:1,audioBuf:{duration:.00580498866}},2:{id:2,audioBuf:{duration:.00580498866}}},currentCtx:null,'
+    b'setSourceState(src,state){src.state=state;if(state===4116){src.bufsProcessed=src.bufQueue.length;src.audioQueue.length=0}},'
+    b'updateSourceTime(src){var currentTime=src.context.audioCtx.currentTime;if(src.state!==4114){return currentTime}'
+    b'if(!isFinite(src.bufStartTime)){src.bufStartTime=currentTime-src.bufOffset/src.playbackRate;src.bufOffset=0}'
+    b'var nextStartTime=0;while(src.audioQueue.length){var audioSrc=src.audioQueue[0];src.bufsProcessed+=audioSrc._skipCount;'
+    b'nextStartTime=audioSrc._startTime+audioSrc._duration;if(currentTime<nextStartTime){break}src.audioQueue.shift();'
+    b'src.bufStartTime=nextStartTime;src.bufOffset=0;src.bufsProcessed++}'
+    b'if(src.bufsProcessed>=src.bufQueue.length&&!src.looping){AL.setSourceState(src,4116)}'
+    b'else if(src.audioQueue[0]){src.bufOffset=(currentTime-src.audioQueue[0]._startTime)*src.playbackRate}'
+    b'else{for(var i=0;i<src.bufQueue.length;i++){var buf=src.bufQueue[src.bufsProcessed];if(buf&&buf.length>0){'
+    b'nextStartTime=src.bufStartTime+buf.audioBuf.duration/src.playbackRate;'
+    b'if(currentTime<nextStartTime){src.bufOffset=(currentTime-src.bufStartTime)*src.playbackRate;break}'
+    b'src.bufStartTime=nextStartTime}src.bufOffset=0;src.bufsProcessed++}}return currentTime},'
+    b'getSourceParam(funcname,sourceId,param){if(!AL.currentCtx){return null}var src=AL.currentCtx.sources[sourceId];'
+    b'if(!src){return null}switch(param){case 4112:return src.state;'
+    b'case 4118:if(src.bufQueue.length===1&&src.bufQueue[0].id===0||src.looping){return 0}return src.bufsProcessed;default:return null}}};'
 )
 
 
@@ -51,6 +67,9 @@ class ExposeAsyncifyTests(unittest.TestCase):
             b"fd_pread|",
             b'Module["HEAPU8"]=HEAPU8=',
             b'Module["_retrom_async_ops_pending"]=',
+            b"case 4112:return src.state;",
+            b"case 4118:if(src.bufQueue.length===1&&src.bufQueue[0].id===0||src.looping){return 0}return src.bufsProcessed;",
+            b"if(!isFinite(src.bufStartTime)){src.bufStartTime=currentTime-src.bufOffset/src.playbackRate;src.bufOffset=0}",
         ):
             with self.assertRaises(ValueError):
                 MOD.patch_payload(SAMPLE_JS.replace(needle, b""))
@@ -89,6 +108,11 @@ class ExposeAsyncifyTests(unittest.TestCase):
         self.assertIn("LibRetro::FlushAudio()", core_src)
         env_src = (REPO_ROOT / "src/citra_libretro/environment.cpp").read_text(encoding="utf-8")
         self.assertIn("pending_audio_samples", env_src)
+        self.assertIn("SCREEN_REFRESH_RATE", env_src)
+        self.assertIn("BASE_CLOCK_RATE_ARM11", env_src)
+        win_src = (REPO_ROOT / "src/citra_libretro/emu_window/libretro_window.cpp").read_text(encoding="utf-8")
+        self.assertIn("SCREEN_REFRESH_RATE", win_src)
+        self.assertIn("BASE_CLOCK_RATE_ARM11", win_src)
         romfs_src = (REPO_ROOT / "src/core/file_sys/romfs_reader.cpp").read_text(encoding="utf-8")
         self.assertIn("cache_mutex", romfs_src)
         self.assertIn("#ifdef __EMSCRIPTEN__", romfs_src)
@@ -255,6 +279,86 @@ ctx.Module.retromContentFdRead = async (fd, iov, iovcnt, pnum) => {
   assert.strictEqual(streams[3].position, 321);
   console.log(JSON.stringify({ ok: true }));
 })().catch((e) => { console.error(e); process.exit(1); });
+"""
+        proc = subprocess.run(["node", "-e", script, patched], capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(proc.stdout.strip()), {"ok": True})
+
+    def test_openal_source_queries_refresh_time_and_preroll_streaming_sources(self) -> None:
+        patched = MOD.patch_payload(SAMPLE_JS).decode("utf-8")
+        script = r"""
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+const patched = process.argv[1];
+const sab = new SharedArrayBuffer(512);
+const ctx = vm.createContext({
+  SharedArrayBuffer, Int32Array, Int8Array, Uint8Array, Uint32Array, BigInt, Number, Promise, Atomics, Math, Object, isFinite,
+  wasmMemory: { buffer: sab },
+  MainLoop: { func: () => {}, resume() {} },
+  FS: { streams: {}, read: null },
+  SYSCALLS: { getStreamFromFD() { return null; } },
+  bigintToI53Checked: (v) => Number(v),
+  _pthread_self: () => 1,
+  err: (e) => { throw e; },
+  postMessage: () => {},
+  proxyToMainThread: () => 0,
+});
+vm.runInContext(patched, ctx);
+const AL = ctx.AL;
+// Populate 22 buffers (~127.7ms total ring capacity @ 44.1kHz)
+for (let i = 1; i <= 22; i++) AL.buffers[i] = { id: i, length: 256, audioBuf: { duration: 256 / 44100 } };
+const audioCtx = { currentTime: 10.0 };
+const src = {
+  type: 4137, state: 4114, looping: false, playbackRate: 1,
+  context: { audioCtx },
+  bufStartTime: -Infinity, bufOffset: 0, bufsProcessed: 0,
+  bufQueue: [AL.buffers[1], AL.buffers[2]],
+  audioQueue: [],
+};
+AL.currentCtx = { sources: { 1: src } };
+
+// 1. Streaming start applies ~47.9ms pre-roll (3/8 of 127.7ms ring, capped at 48ms) and clamps bufOffset >= 0.
+AL.updateSourceTime(src);
+assert.ok(src.bufStartTime > 10.045 && src.bufStartTime <= 10.048001, `unexpected preRoll bufStartTime=${src.bufStartTime}`);
+assert.strictEqual(src.bufOffset, 0);
+
+// 2. While playing, getSourceParam(4118) immediately reflects elapsed audioCtx.currentTime without waiting for QUEUE_INTERVAL.
+src.audioQueue = [
+  { _startTime: src.bufStartTime, _duration: 256 / 44100, _skipCount: 0 },
+  { _startTime: src.bufStartTime + 256 / 44100, _duration: 256 / 44100, _skipCount: 0 },
+];
+audioCtx.currentTime = src.bufStartTime + 0.001;
+assert.strictEqual(AL.getSourceParam("alGetSourcei", 1, 4118), 0);
+assert.strictEqual(AL.getSourceParam("alGetSourcei", 1, 4112), 4114);
+// Advance past first buffer: getSourceParam(4118) immediately sees 1 processed buffer.
+audioCtx.currentTime = src.bufStartTime + 256 / 44100 + 0.0005;
+assert.strictEqual(AL.getSourceParam("alGetSourcei", 1, 4118), 1);
+assert.strictEqual(AL.getSourceParam("alGetSourcei", 1, 4112), 4114);
+// Advance past second buffer: getSourceParam(4112) immediately sees AL_STOPPED (4116) and 2 processed buffers.
+audioCtx.currentTime = src.bufStartTime + 2 * (256 / 44100) + 0.001;
+assert.strictEqual(AL.getSourceParam("alGetSourcei", 1, 4112), 4116);
+assert.strictEqual(AL.getSourceParam("alGetSourcei", 1, 4118), 2);
+
+// 3. Static sources (4136) and paused resumes (bufOffset > 0) do NOT get streaming pre-roll.
+const staticSrc = {
+  type: 4136, state: 4114, looping: false, playbackRate: 1,
+  context: { audioCtx },
+  bufStartTime: -Infinity, bufOffset: 0, bufsProcessed: 0,
+  bufQueue: [AL.buffers[1]],
+  audioQueue: [{ _startTime: audioCtx.currentTime, _duration: 0.5, _skipCount: 0 }],
+};
+AL.updateSourceTime(staticSrc);
+assert.strictEqual(staticSrc.bufStartTime, audioCtx.currentTime);
+
+const resumedSrc = {
+  type: 4137, state: 4114, looping: false, playbackRate: 1,
+  context: { audioCtx },
+  bufStartTime: -Infinity, bufOffset: 0.002, bufsProcessed: 0,
+  bufQueue: [AL.buffers[1]],
+  audioQueue: [{ _startTime: audioCtx.currentTime - 0.002, _duration: 0.5, _skipCount: 0 }],
+};
+AL.updateSourceTime(resumedSrc);
+assert.ok(Math.abs(resumedSrc.bufStartTime - (audioCtx.currentTime - 0.002)) < 1e-9);
+console.log(JSON.stringify({ ok: true }));
 """
         proc = subprocess.run(["node", "-e", script, patched], capture_output=True, text=True, check=True)
         self.assertEqual(json.loads(proc.stdout.strip()), {"ok": True})

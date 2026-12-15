@@ -44,6 +44,33 @@ READV_REPLACEMENT = (
 FD_READ_MARKER = b"function _fd_read(fd,iov,iovcnt,pnum){"
 FD_PREAD_MARKER = b"function _fd_pread(fd,iov,iovcnt,offset,pnum){"
 MAIN_MESSAGE_MARKER = b"var cmd=d.cmd;if(d.targetThread&&d.targetThread!=_pthread_self())"
+AL_STATE_MARKER = b"case 4112:return src.state;"
+AL_PROCESSED_MARKER = (
+    b"case 4118:if(src.bufQueue.length===1&&src.bufQueue[0].id===0||src.looping){return 0}return src.bufsProcessed;"
+)
+AL_BUF_START_MARKER = (
+    b"if(!isFinite(src.bufStartTime)){src.bufStartTime=currentTime-src.bufOffset/src.playbackRate;src.bufOffset=0}"
+)
+AL_BUF_START_REPLACEMENT = (
+    b"if(!isFinite(src.bufStartTime)){"
+    b"var preRoll=0;"
+    b"if(src.type===4137&&src.bufOffset===0&&src.bufQueue[0]&&src.bufQueue[0].audioBuf){"
+    b"var totalBufs=Math.max(0,Object.keys(AL.buffers).length-1);"
+    b"preRoll=Math.min(.048,totalBufs*src.bufQueue[0].audioBuf.duration*.375)}"
+    b"src.bufStartTime=currentTime+preRoll-src.bufOffset/src.playbackRate;src.bufOffset=0}"
+)
+AL_BUF_OFFSET_QUEUE_MARKER = (
+    b"else if(src.audioQueue[0]){src.bufOffset=(currentTime-src.audioQueue[0]._startTime)*src.playbackRate}"
+)
+AL_BUF_OFFSET_QUEUE_REPLACEMENT = (
+    b"else if(src.audioQueue[0]){src.bufOffset=Math.max(0,(currentTime-src.audioQueue[0]._startTime)*src.playbackRate)}"
+)
+AL_BUF_OFFSET_FALLBACK_MARKER = (
+    b"if(currentTime<nextStartTime){src.bufOffset=(currentTime-src.bufStartTime)*src.playbackRate;break}"
+)
+AL_BUF_OFFSET_FALLBACK_REPLACEMENT = (
+    b"if(currentTime<nextStartTime){src.bufOffset=Math.max(0,(currentTime-src.bufStartTime)*src.playbackRate);break}"
+)
 
 
 def patch_payload(payload: bytes) -> bytes:
@@ -143,6 +170,31 @@ def patch_payload(payload: bytes) -> bytes:
         b"return}if(d.targetThread&&d.targetThread!=_pthread_self())",
         1,
     )
+
+    if payload.count(AL_STATE_MARKER) != 1:
+        raise ValueError("EMULATORJS_RUNTIME_OPENAL_STATE_INVALID")
+    payload = payload.replace(
+        AL_STATE_MARKER,
+        b"case 4112:if(src.state===4114)AL.updateSourceTime(src);return src.state;",
+        1,
+    )
+    if payload.count(AL_PROCESSED_MARKER) != 1:
+        raise ValueError("EMULATORJS_RUNTIME_OPENAL_PROCESSED_INVALID")
+    payload = payload.replace(
+        AL_PROCESSED_MARKER,
+        b"case 4118:if(src.bufQueue.length===1&&src.bufQueue[0].id===0||src.looping){return 0}"
+        b"if(src.state===4114)AL.updateSourceTime(src);return src.bufsProcessed;",
+        1,
+    )
+    if payload.count(AL_BUF_START_MARKER) != 1:
+        raise ValueError("EMULATORJS_RUNTIME_OPENAL_START_TIME_INVALID")
+    payload = payload.replace(AL_BUF_START_MARKER, AL_BUF_START_REPLACEMENT, 1)
+    if payload.count(AL_BUF_OFFSET_QUEUE_MARKER) != 1:
+        raise ValueError("EMULATORJS_RUNTIME_OPENAL_OFFSET_QUEUE_INVALID")
+    payload = payload.replace(AL_BUF_OFFSET_QUEUE_MARKER, AL_BUF_OFFSET_QUEUE_REPLACEMENT, 1)
+    if payload.count(AL_BUF_OFFSET_FALLBACK_MARKER) != 1:
+        raise ValueError("EMULATORJS_RUNTIME_OPENAL_OFFSET_FALLBACK_INVALID")
+    payload = payload.replace(AL_BUF_OFFSET_FALLBACK_MARKER, AL_BUF_OFFSET_FALLBACK_REPLACEMENT, 1)
     return payload
 
 

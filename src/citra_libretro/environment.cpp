@@ -10,6 +10,7 @@
 #include "audio_core/libretro_sink.h"
 #include "common/scm_rev.h"
 #include "core/3ds.h"
+#include "core/core_timing.h"
 #include "emu_window/libretro_window.h"
 #include "environment.h"
 
@@ -303,8 +304,11 @@ void retro_set_input_state(retro_input_state_t cb) {
 }
 
 void retro_get_system_av_info(struct retro_system_av_info* info) {
-    info->timing.fps = 60.0;
-    info->timing.sample_rate = AudioCore::native_sample_rate;
+    // Report the exact 3DS hardware refresh rate (268,111,856 / 4,481,136 = 59.831225 Hz)
+    // and exact DSP HLE sample rate (268,111,856 / 8,192 = 32,728.498 Hz) so RetroArch's
+    // audio_driver_monitor_adjust_system_rates() matches 60 Hz browser rAF with zero drift.
+    info->timing.fps = SCREEN_REFRESH_RATE;
+    info->timing.sample_rate = static_cast<double>(BASE_CLOCK_RATE_ARM11) / 8192.0;
 
     // Compute geometry from current settings so the frontend allocates the
     // correct framebuffer on first use.
