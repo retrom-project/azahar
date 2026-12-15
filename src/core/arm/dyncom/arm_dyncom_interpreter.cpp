@@ -5,6 +5,7 @@
 #define CITRA_IGNORE_EXIT(x)
 
 #include <algorithm>
+#include <bit>
 #include <cstdio>
 #include <cstring>
 #include "common/common_types.h"
@@ -34,53 +35,53 @@
 #define ROTATE_RIGHT_32(n, i) ROTATE_RIGHT(n, i, 32)
 #define ROTATE_LEFT_32(n, i) ROTATE_LEFT(n, i, 32)
 
-static bool CondPassed(const ARMul_State* cpu, unsigned int cond) {
-    const bool n_flag = cpu->NFlag != 0;
-    const bool z_flag = cpu->ZFlag != 0;
-    const bool c_flag = cpu->CFlag != 0;
-    const bool v_flag = cpu->VFlag != 0;
+#if defined(__GNUC__) || defined(__clang__)
+#define DYNCOM_ALWAYS_INLINE __attribute__((always_inline)) inline
+#else
+#define DYNCOM_ALWAYS_INLINE inline
+#endif
 
-    switch (cond) {
-    case ConditionCode::EQ:
-        return z_flag;
-    case ConditionCode::NE:
-        return !z_flag;
-    case ConditionCode::CS:
-        return c_flag;
-    case ConditionCode::CC:
-        return !c_flag;
-    case ConditionCode::MI:
-        return n_flag;
-    case ConditionCode::PL:
-        return !n_flag;
-    case ConditionCode::VS:
-        return v_flag;
-    case ConditionCode::VC:
-        return !v_flag;
-    case ConditionCode::HI:
-        return (c_flag && !z_flag);
-    case ConditionCode::LS:
-        return (!c_flag || z_flag);
-    case ConditionCode::GE:
-        return (n_flag == v_flag);
-    case ConditionCode::LT:
-        return (n_flag != v_flag);
-    case ConditionCode::GT:
-        return (!z_flag && (n_flag == v_flag));
-    case ConditionCode::LE:
-        return (z_flag || (n_flag != v_flag));
-    case ConditionCode::AL:
-    case ConditionCode::NV: // Unconditional
-        return true;
-    }
+static DYNCOM_ALWAYS_INLINE bool CondPassed(const ARMul_State* cpu, unsigned int cond) {
+    static constexpr u16 kCondTable[16] = {
+        0xF0F0, // EQ: Z == 1
+        0x0F0F, // NE: Z == 0
+        0xCCCC, // CS: C == 1
+        0x3333, // CC: C == 0
+        0xFF00, // MI: N == 1
+        0x00FF, // PL: N == 0
+        0xAAAA, // VS: V == 1
+        0x5555, // VC: V == 0
+        0x0C0C, // HI: C == 1 && Z == 0
+        0xF3F3, // LS: C == 0 || Z == 1
+        0xAA55, // GE: N == V
+        0x55AA, // LT: N != V
+        0x0A05, // GT: Z == 0 && N == V
+        0xF5FA, // LE: Z == 1 || N != V
+        0xFFFF, // AL: always
+        0xFFFF, // NV: unconditional
+    };
+    const u32 nzcv = ((cpu->NFlag != 0) << 3) | ((cpu->ZFlag != 0) << 2) |
+                     ((cpu->CFlag != 0) << 1) | (cpu->VFlag != 0);
+    return ((kCondTable[cond & 0xFu] >> nzcv) & 1u) != 0;
+}
 
-    return false;
+static DYNCOM_ALWAYS_INLINE u32 AddWithCarryFast(u32 left, u32 right, u32 carry_in,
+                                                 bool& carry_out, bool& overflow) {
+    const u64 unsigned_sum =
+        static_cast<u64>(left) + static_cast<u64>(right) + static_cast<u64>(carry_in);
+    const s64 signed_sum = static_cast<s64>(static_cast<s32>(left)) +
+                           static_cast<s64>(static_cast<s32>(right)) + static_cast<s64>(carry_in);
+    const u32 result = static_cast<u32>(unsigned_sum);
+    carry_out = (static_cast<u64>(result) != unsigned_sum);
+    overflow = (static_cast<s64>(static_cast<s32>(result)) != signed_sum);
+    return result;
 }
 
 static unsigned int DPO(Immediate)(ARMul_State* cpu, unsigned int sht_oper) {
     unsigned int immed_8 = BITS(sht_oper, 0, 7);
     unsigned int rotate_imm = BITS(sht_oper, 8, 11);
-    unsigned int shifter_operand = ROTATE_RIGHT_32(immed_8, rotate_imm * 2);
+    unsigned int rot = rotate_imm * 2;
+    unsigned int shifter_operand = rot == 0 ? immed_8 : ROTATE_RIGHT_32(immed_8, rot);
     if (rotate_imm == 0)
         cpu->shifter_carry_out = cpu->CFlag;
     else
@@ -88,14 +89,15 @@ static unsigned int DPO(Immediate)(ARMul_State* cpu, unsigned int sht_oper) {
     return shifter_operand;
 }
 
-static unsigned int DPO(Register)(ARMul_State* cpu, unsigned int sht_oper) {
+static DYNCOM_ALWAYS_INLINE unsigned int DPO(Register)(ARMul_State* cpu, unsigned int sht_oper) {
     unsigned int rm = CHECK_READ_REG15(cpu, RM);
     unsigned int shifter_operand = rm;
     cpu->shifter_carry_out = cpu->CFlag;
     return shifter_operand;
 }
 
-static unsigned int DPO(LogicalShiftLeftByImmediate)(ARMul_State* cpu, unsigned int sht_oper) {
+static DYNCOM_ALWAYS_INLINE unsigned int DPO(LogicalShiftLeftByImmediate)(ARMul_State* cpu,
+                                                                          unsigned int sht_oper) {
     int shift_imm = BITS(sht_oper, 7, 11);
     unsigned int rm = CHECK_READ_REG15(cpu, RM);
     unsigned int shifter_operand;
@@ -109,7 +111,8 @@ static unsigned int DPO(LogicalShiftLeftByImmediate)(ARMul_State* cpu, unsigned 
     return shifter_operand;
 }
 
-static unsigned int DPO(LogicalShiftLeftByRegister)(ARMul_State* cpu, unsigned int sht_oper) {
+static DYNCOM_ALWAYS_INLINE unsigned int DPO(LogicalShiftLeftByRegister)(ARMul_State* cpu,
+                                                                         unsigned int sht_oper) {
     int shifter_operand;
     unsigned int rm = CHECK_READ_REG15(cpu, RM);
     unsigned int rs = CHECK_READ_REG15(cpu, RS);
@@ -129,7 +132,8 @@ static unsigned int DPO(LogicalShiftLeftByRegister)(ARMul_State* cpu, unsigned i
     return shifter_operand;
 }
 
-static unsigned int DPO(LogicalShiftRightByImmediate)(ARMul_State* cpu, unsigned int sht_oper) {
+static DYNCOM_ALWAYS_INLINE unsigned int DPO(LogicalShiftRightByImmediate)(ARMul_State* cpu,
+                                                                           unsigned int sht_oper) {
     unsigned int rm = CHECK_READ_REG15(cpu, RM);
     unsigned int shifter_operand;
     int shift_imm = BITS(sht_oper, 7, 11);
@@ -143,7 +147,8 @@ static unsigned int DPO(LogicalShiftRightByImmediate)(ARMul_State* cpu, unsigned
     return shifter_operand;
 }
 
-static unsigned int DPO(LogicalShiftRightByRegister)(ARMul_State* cpu, unsigned int sht_oper) {
+static DYNCOM_ALWAYS_INLINE unsigned int DPO(LogicalShiftRightByRegister)(ARMul_State* cpu,
+                                                                          unsigned int sht_oper) {
     unsigned int rs = CHECK_READ_REG15(cpu, RS);
     unsigned int rm = CHECK_READ_REG15(cpu, RM);
     unsigned int shifter_operand;
@@ -163,7 +168,8 @@ static unsigned int DPO(LogicalShiftRightByRegister)(ARMul_State* cpu, unsigned 
     return shifter_operand;
 }
 
-static unsigned int DPO(ArithmeticShiftRightByImmediate)(ARMul_State* cpu, unsigned int sht_oper) {
+static DYNCOM_ALWAYS_INLINE unsigned int DPO(ArithmeticShiftRightByImmediate)(
+    ARMul_State* cpu, unsigned int sht_oper) {
     unsigned int rm = CHECK_READ_REG15(cpu, RM);
     unsigned int shifter_operand;
     int shift_imm = BITS(sht_oper, 7, 11);
@@ -245,7 +251,8 @@ static unsigned int DPO(RotateRightByRegister)(ARMul_State* cpu, unsigned int sh
 #define P_BIT BIT(inst, 24)
 #define OFFSET_12 BITS(inst, 0, 11)
 
-static void LnSWoUB(ImmediateOffset)(ARMul_State* cpu, unsigned int inst, unsigned int& virt_addr) {
+static DYNCOM_ALWAYS_INLINE void LnSWoUB(ImmediateOffset)(ARMul_State* cpu, unsigned int inst,
+                                                          unsigned int& virt_addr) {
     unsigned int Rn = BITS(inst, 16, 19);
     unsigned int addr;
 
@@ -257,7 +264,8 @@ static void LnSWoUB(ImmediateOffset)(ARMul_State* cpu, unsigned int inst, unsign
     virt_addr = addr;
 }
 
-static void LnSWoUB(RegisterOffset)(ARMul_State* cpu, unsigned int inst, unsigned int& virt_addr) {
+static DYNCOM_ALWAYS_INLINE void LnSWoUB(RegisterOffset)(ARMul_State* cpu, unsigned int inst,
+                                                         unsigned int& virt_addr) {
     unsigned int Rn = BITS(inst, 16, 19);
     unsigned int Rm = BITS(inst, 0, 3);
     unsigned int rn = CHECK_READ_REG15_WA(cpu, Rn);
@@ -272,8 +280,8 @@ static void LnSWoUB(RegisterOffset)(ARMul_State* cpu, unsigned int inst, unsigne
     virt_addr = addr;
 }
 
-static void LnSWoUB(ImmediatePostIndexed)(ARMul_State* cpu, unsigned int inst,
-                                          unsigned int& virt_addr) {
+static DYNCOM_ALWAYS_INLINE void LnSWoUB(ImmediatePostIndexed)(ARMul_State* cpu, unsigned int inst,
+                                                               unsigned int& virt_addr) {
     unsigned int Rn = BITS(inst, 16, 19);
     unsigned int addr = CHECK_READ_REG15_WA(cpu, Rn);
 
@@ -285,8 +293,8 @@ static void LnSWoUB(ImmediatePostIndexed)(ARMul_State* cpu, unsigned int inst,
     virt_addr = addr;
 }
 
-static void LnSWoUB(ImmediatePreIndexed)(ARMul_State* cpu, unsigned int inst,
-                                         unsigned int& virt_addr) {
+static DYNCOM_ALWAYS_INLINE void LnSWoUB(ImmediatePreIndexed)(ARMul_State* cpu, unsigned int inst,
+                                                              unsigned int& virt_addr) {
     unsigned int Rn = BITS(inst, 16, 19);
     unsigned int addr;
 
@@ -458,7 +466,8 @@ static void LnSWoUB(RegisterPostIndexed)(ARMul_State* cpu, unsigned int inst,
     }
 }
 
-static void MLnS(ImmediateOffset)(ARMul_State* cpu, unsigned int inst, unsigned int& virt_addr) {
+static DYNCOM_ALWAYS_INLINE void MLnS(ImmediateOffset)(ARMul_State* cpu, unsigned int inst,
+                                                       unsigned int& virt_addr) {
     unsigned int immedL = BITS(inst, 0, 3);
     unsigned int immedH = BITS(inst, 8, 11);
     unsigned int Rn = BITS(inst, 16, 19);
@@ -474,7 +483,8 @@ static void MLnS(ImmediateOffset)(ARMul_State* cpu, unsigned int inst, unsigned 
     virt_addr = addr;
 }
 
-static void MLnS(RegisterOffset)(ARMul_State* cpu, unsigned int inst, unsigned int& virt_addr) {
+static DYNCOM_ALWAYS_INLINE void MLnS(RegisterOffset)(ARMul_State* cpu, unsigned int inst,
+                                                      unsigned int& virt_addr) {
     unsigned int addr;
     unsigned int Rn = BITS(inst, 16, 19);
     unsigned int Rm = BITS(inst, 0, 3);
@@ -545,16 +555,10 @@ static void MLnS(RegisterPostIndexed)(ARMul_State* cpu, unsigned int inst,
     }
 }
 
-static void LdnStM(DecrementBefore)(ARMul_State* cpu, unsigned int inst, unsigned int& virt_addr) {
+static DYNCOM_ALWAYS_INLINE void LdnStM(DecrementBefore)(ARMul_State* cpu, unsigned int inst,
+                                                         unsigned int& virt_addr) {
     unsigned int Rn = BITS(inst, 16, 19);
-    unsigned int i = BITS(inst, 0, 15);
-    int count = 0;
-
-    while (i) {
-        if (i & 1)
-            count++;
-        i = i >> 1;
-    }
+    unsigned int count = static_cast<unsigned int>(std::popcount(BITS(inst, 0, 15)));
 
     virt_addr = CHECK_READ_REG15_WA(cpu, Rn) - count * 4;
 
@@ -562,16 +566,10 @@ static void LdnStM(DecrementBefore)(ARMul_State* cpu, unsigned int inst, unsigne
         cpu->Reg[Rn] -= count * 4;
 }
 
-static void LdnStM(IncrementBefore)(ARMul_State* cpu, unsigned int inst, unsigned int& virt_addr) {
+static DYNCOM_ALWAYS_INLINE void LdnStM(IncrementBefore)(ARMul_State* cpu, unsigned int inst,
+                                                         unsigned int& virt_addr) {
     unsigned int Rn = BITS(inst, 16, 19);
-    unsigned int i = BITS(inst, 0, 15);
-    int count = 0;
-
-    while (i) {
-        if (i & 1)
-            count++;
-        i = i >> 1;
-    }
+    unsigned int count = static_cast<unsigned int>(std::popcount(BITS(inst, 0, 15)));
 
     virt_addr = CHECK_READ_REG15_WA(cpu, Rn) + 4;
 
@@ -579,16 +577,10 @@ static void LdnStM(IncrementBefore)(ARMul_State* cpu, unsigned int inst, unsigne
         cpu->Reg[Rn] += count * 4;
 }
 
-static void LdnStM(IncrementAfter)(ARMul_State* cpu, unsigned int inst, unsigned int& virt_addr) {
+static DYNCOM_ALWAYS_INLINE void LdnStM(IncrementAfter)(ARMul_State* cpu, unsigned int inst,
+                                                        unsigned int& virt_addr) {
     unsigned int Rn = BITS(inst, 16, 19);
-    unsigned int i = BITS(inst, 0, 15);
-    int count = 0;
-
-    while (i) {
-        if (i & 1)
-            count++;
-        i = i >> 1;
-    }
+    unsigned int count = static_cast<unsigned int>(std::popcount(BITS(inst, 0, 15)));
 
     virt_addr = CHECK_READ_REG15_WA(cpu, Rn);
 
@@ -596,15 +588,10 @@ static void LdnStM(IncrementAfter)(ARMul_State* cpu, unsigned int inst, unsigned
         cpu->Reg[Rn] += count * 4;
 }
 
-static void LdnStM(DecrementAfter)(ARMul_State* cpu, unsigned int inst, unsigned int& virt_addr) {
+static DYNCOM_ALWAYS_INLINE void LdnStM(DecrementAfter)(ARMul_State* cpu, unsigned int inst,
+                                                        unsigned int& virt_addr) {
     unsigned int Rn = BITS(inst, 16, 19);
-    unsigned int i = BITS(inst, 0, 15);
-    int count = 0;
-    while (i) {
-        if (i & 1)
-            count++;
-        i = i >> 1;
-    }
+    unsigned int count = static_cast<unsigned int>(std::popcount(BITS(inst, 0, 15)));
     unsigned int rn = CHECK_READ_REG15_WA(cpu, Rn);
     unsigned int start_addr = rn - count * 4 + 4;
 
@@ -615,8 +602,8 @@ static void LdnStM(DecrementAfter)(ARMul_State* cpu, unsigned int inst, unsigned
     }
 }
 
-static void LnSWoUB(ScaledRegisterOffset)(ARMul_State* cpu, unsigned int inst,
-                                          unsigned int& virt_addr) {
+static DYNCOM_ALWAYS_INLINE void LnSWoUB(ScaledRegisterOffset)(ARMul_State* cpu, unsigned int inst,
+                                                               unsigned int& virt_addr) {
     unsigned int shift = BITS(inst, 5, 6);
     unsigned int shift_imm = BITS(inst, 7, 11);
     unsigned int Rn = BITS(inst, 16, 19);
@@ -906,12 +893,14 @@ static int InterpreterTranslateSingle(ARMul_State* cpu, std::size_t& bb_start, u
     return KEEP_GOING;
 }
 
-static inline unsigned int EvalShifterOperand(ARMul_State* cpu, shtop_fp_t fn,
-                                              unsigned int sht_oper) {
-    if (fn == DPO(Immediate)) [[likely]] {
-        return DPO(Immediate)(cpu, sht_oper);
+static DYNCOM_ALWAYS_INLINE unsigned int EvalShifterOperand(ARMul_State* cpu,
+                                                            unsigned int imm_mode, shtop_fp_t fn,
+                                                            unsigned int sht_oper) {
+    if (imm_mode != 0) [[likely]] {
+        cpu->shifter_carry_out = (imm_mode == 1u) ? cpu->CFlag : BIT(sht_oper, 31);
+        return sht_oper;
     }
-    if (fn == DPO(Register)) {
+    if (fn == DPO(Register)) [[likely]] {
         return DPO(Register)(cpu, sht_oper);
     }
     if (fn == DPO(LogicalShiftLeftByImmediate)) {
@@ -920,11 +909,30 @@ static inline unsigned int EvalShifterOperand(ARMul_State* cpu, shtop_fp_t fn,
     if (fn == DPO(LogicalShiftRightByImmediate)) {
         return DPO(LogicalShiftRightByImmediate)(cpu, sht_oper);
     }
+    if (fn == DPO(ArithmeticShiftRightByImmediate)) {
+        return DPO(ArithmeticShiftRightByImmediate)(cpu, sht_oper);
+    }
+    if (fn == DPO(LogicalShiftLeftByRegister)) {
+        return DPO(LogicalShiftLeftByRegister)(cpu, sht_oper);
+    }
+    if (fn == DPO(LogicalShiftRightByRegister)) {
+        return DPO(LogicalShiftRightByRegister)(cpu, sht_oper);
+    }
     return fn(cpu, sht_oper);
 }
 
-static inline void EvalAddressingOp(ARMul_State* cpu, get_addr_fp_t fn, unsigned int inst,
-                                    unsigned int& virt_addr) {
+static DYNCOM_ALWAYS_INLINE unsigned int EvalShifterOperandNoCarry(ARMul_State* cpu,
+                                                                   unsigned int imm_mode,
+                                                                   shtop_fp_t fn,
+                                                                   unsigned int sht_oper) {
+    if (imm_mode != 0) [[likely]] {
+        return sht_oper;
+    }
+    return EvalShifterOperand(cpu, 0, fn, sht_oper);
+}
+
+static DYNCOM_ALWAYS_INLINE void EvalAddressingOp(ARMul_State* cpu, get_addr_fp_t fn,
+                                                  unsigned int inst, unsigned int& virt_addr) {
     if (fn == LnSWoUB(ImmediateOffset)) [[likely]] {
         LnSWoUB(ImmediateOffset)(cpu, inst, virt_addr);
         return;
@@ -939,6 +947,18 @@ static inline void EvalAddressingOp(ARMul_State* cpu, get_addr_fp_t fn, unsigned
     }
     if (fn == LnSWoUB(RegisterOffset)) {
         LnSWoUB(RegisterOffset)(cpu, inst, virt_addr);
+        return;
+    }
+    if (fn == LnSWoUB(ScaledRegisterOffset)) {
+        LnSWoUB(ScaledRegisterOffset)(cpu, inst, virt_addr);
+        return;
+    }
+    if (fn == MLnS(ImmediateOffset)) {
+        MLnS(ImmediateOffset)(cpu, inst, virt_addr);
+        return;
+    }
+    if (fn == MLnS(RegisterOffset)) {
+        MLnS(RegisterOffset)(cpu, inst, virt_addr);
         return;
     }
     if (fn == LdnStM(IncrementAfter)) {
@@ -1027,29 +1047,8 @@ static inline void FastWrite32(ARMul_State* cpu, u8* const* fastmem_pages, u32 a
     cpu->WriteMemory32(addr, data);
 }
 
-static int clz(unsigned int x) {
-    int n;
-    if (x == 0)
-        return (32);
-    n = 1;
-    if ((x >> 16) == 0) {
-        n = n + 16;
-        x = x << 16;
-    }
-    if ((x >> 24) == 0) {
-        n = n + 8;
-        x = x << 8;
-    }
-    if ((x >> 28) == 0) {
-        n = n + 4;
-        x = x << 4;
-    }
-    if ((x >> 30) == 0) {
-        n = n + 2;
-        x = x << 2;
-    }
-    n = n - (x >> 31);
-    return n;
+static DYNCOM_ALWAYS_INLINE int clz(unsigned int x) {
+    return std::countl_zero(static_cast<u32>(x));
 }
 
 MICROPROFILE_DEFINE(DynCom_Execute, "DynCom", "Execute", MP_RGB(255, 0, 0));
@@ -1079,7 +1078,11 @@ unsigned InterpreterMainLoop(ARMul_State* cpu) {
 #define RDLO cpu->Reg[inst_cream->RdLo]
 #define LINK_RTN_ADDR (cpu->Reg[14] = cpu->Reg[15] + 4)
 #define SET_PC (cpu->Reg[15] = cpu->Reg[15] + 8 + inst_cream->signed_immed_24)
-#define SHIFTER_OPERAND EvalShifterOperand(cpu, inst_cream->shtop_func, inst_cream->shifter_operand)
+#define SHIFTER_OPERAND                                                                            \
+    EvalShifterOperand(cpu, inst_cream->I, inst_cream->shtop_func, inst_cream->shifter_operand)
+#define SHIFTER_OPERAND_NO_CARRY                                                                   \
+    EvalShifterOperandNoCarry(cpu, inst_cream->I, inst_cream->shtop_func,                          \
+                              inst_cream->shifter_operand)
 
 #define FETCH_INST                                                                                 \
     if (inst_base->br != TransExtData::NON_BRANCH)                                                 \
@@ -1854,7 +1857,7 @@ ADC_INST: {
 
         bool carry;
         bool overflow;
-        RD = AddWithCarry(rn_val, SHIFTER_OPERAND, cpu->CFlag, &carry, &overflow);
+        RD = AddWithCarryFast(rn_val, SHIFTER_OPERAND_NO_CARRY, cpu->CFlag, carry, overflow);
 
         if (inst_cream->S && (inst_cream->Rd == 15)) {
             if (cpu->CurrentModeHasSPSR()) {
@@ -1882,25 +1885,26 @@ ADD_INST: {
     if (inst_base->cond == ConditionCode::AL || CondPassed(cpu, inst_base->cond)) {
         add_inst* const inst_cream = (add_inst*)inst_base->component;
 
-        u32 rn_val = CHECK_READ_REG15_WA(cpu, inst_cream->Rn);
+        const u32 rn_val = CHECK_READ_REG15_WA(cpu, inst_cream->Rn);
+        const u32 op2 = SHIFTER_OPERAND_NO_CARRY;
+        const u32 res = rn_val + op2;
+        RD = res;
 
-        bool carry;
-        bool overflow;
-        RD = AddWithCarry(rn_val, SHIFTER_OPERAND, 0, &carry, &overflow);
-
-        if (inst_cream->S && (inst_cream->Rd == 15)) {
-            if (cpu->CurrentModeHasSPSR()) {
-                cpu->Cpsr = cpu->Spsr_copy;
-                cpu->ChangePrivilegeMode(cpu->Cpsr & 0x1F);
-                LOAD_NZCVT;
+        if (inst_cream->S) [[unlikely]] {
+            if (inst_cream->Rd == 15) {
+                if (cpu->CurrentModeHasSPSR()) {
+                    cpu->Cpsr = cpu->Spsr_copy;
+                    cpu->ChangePrivilegeMode(cpu->Cpsr & 0x1F);
+                    LOAD_NZCVT;
+                }
+            } else {
+                UPDATE_NFLAG(res);
+                UPDATE_ZFLAG(res);
+                cpu->CFlag = (res < rn_val) ? 1 : 0;
+                cpu->VFlag = (((~(rn_val ^ op2)) & (rn_val ^ res)) >> 31) & 1;
             }
-        } else if (inst_cream->S) {
-            UPDATE_NFLAG(RD);
-            UPDATE_ZFLAG(RD);
-            cpu->CFlag = carry;
-            cpu->VFlag = overflow;
         }
-        if (inst_cream->Rd == 15) {
+        if (inst_cream->Rd == 15) [[unlikely]] {
             INC_PC(sizeof(add_inst));
             goto DISPATCH;
         }
@@ -2090,14 +2094,13 @@ CMN_INST: {
         if (inst_cream->Rn == 15)
             rn_val += 2 * cpu->GetInstructionSize();
 
-        bool carry;
-        bool overflow;
-        u32 result = AddWithCarry(rn_val, SHIFTER_OPERAND, 0, &carry, &overflow);
+        const u32 op2 = SHIFTER_OPERAND_NO_CARRY;
+        const u32 result = rn_val + op2;
 
         UPDATE_NFLAG(result);
         UPDATE_ZFLAG(result);
-        cpu->CFlag = carry;
-        cpu->VFlag = overflow;
+        cpu->CFlag = (result < rn_val) ? 1 : 0;
+        cpu->VFlag = (((~(rn_val ^ op2)) & (rn_val ^ result)) >> 31) & 1;
     }
     cpu->Reg[15] += cpu->GetInstructionSize();
     INC_PC(sizeof(cmn_inst));
@@ -2109,17 +2112,16 @@ CMP_INST: {
         cmp_inst* const inst_cream = (cmp_inst*)inst_base->component;
 
         u32 rn_val = RN;
-        if (inst_cream->Rn == 15)
+        if (inst_cream->Rn == 15) [[unlikely]]
             rn_val += 2 * cpu->GetInstructionSize();
 
-        bool carry;
-        bool overflow;
-        u32 result = AddWithCarry(rn_val, ~SHIFTER_OPERAND, 1, &carry, &overflow);
+        const u32 op2 = SHIFTER_OPERAND_NO_CARRY;
+        const u32 result = rn_val - op2;
 
         UPDATE_NFLAG(result);
         UPDATE_ZFLAG(result);
-        cpu->CFlag = carry;
-        cpu->VFlag = overflow;
+        cpu->CFlag = (rn_val >= op2) ? 1 : 0;
+        cpu->VFlag = (((rn_val ^ op2) & (rn_val ^ result)) >> 31) & 1;
     }
     cpu->Reg[15] += cpu->GetInstructionSize();
     INC_PC(sizeof(cmp_inst));
@@ -2241,8 +2243,35 @@ LDM_INST: {
                 addr += 4;
             }
         } else if (!BIT(inst, 22)) {
-            for (int i = 0; i < 16; i++) {
-                if (BIT(inst, i)) {
+            u32 reg_mask = BITS(inst, 0, 15);
+            if (reg_mask != 0) [[likely]] {
+                const u32 count = static_cast<u32>(std::popcount(reg_mask));
+                const u32 offset = addr & Memory::CITRA_PAGE_MASK;
+                if (fastmem_pages && !cpu->InBigEndianMode() &&
+                    offset + count * 4 <= Memory::CITRA_PAGE_SIZE) [[likely]] {
+                    const u8* page = fastmem_pages[addr >> Memory::CITRA_PAGE_BITS];
+                    if (page) [[likely]] {
+                        const u8* p = page + offset;
+                        u32 mask = reg_mask;
+                        while (mask) {
+                            const u32 i = static_cast<u32>(std::countr_zero(mask));
+                            mask &= mask - 1;
+                            u32 ret;
+                            std::memcpy(&ret, p, sizeof(u32));
+                            p += 4;
+                            if (i == 15) {
+                                cpu->TFlag = ret & 0x1;
+                                ret &= 0xFFFFFFFE;
+                            }
+                            cpu->Reg[i] = ret;
+                        }
+                        addr += count * 4;
+                        reg_mask = 0;
+                    }
+                }
+                while (reg_mask) {
+                    const u32 i = static_cast<u32>(std::countr_zero(reg_mask));
+                    reg_mask &= reg_mask - 1;
                     unsigned int ret = FastRead32(cpu, fastmem_pages, addr);
 
                     // For armv5t, should enter thumb when bits[0] is non-zero.
@@ -2590,19 +2619,23 @@ MOV_INST: {
     if (inst_base->cond == ConditionCode::AL || CondPassed(cpu, inst_base->cond)) {
         mov_inst* inst_cream = (mov_inst*)inst_base->component;
 
-        RD = SHIFTER_OPERAND;
-        if (inst_cream->S && (inst_cream->Rd == 15)) {
-            if (cpu->CurrentModeHasSPSR()) {
-                cpu->Cpsr = cpu->Spsr_copy;
-                cpu->ChangePrivilegeMode(cpu->Spsr_copy & 0x1F);
-                LOAD_NZCVT;
+        if (!inst_cream->S) [[likely]] {
+            RD = SHIFTER_OPERAND_NO_CARRY;
+        } else {
+            RD = SHIFTER_OPERAND;
+            if (inst_cream->Rd == 15) {
+                if (cpu->CurrentModeHasSPSR()) {
+                    cpu->Cpsr = cpu->Spsr_copy;
+                    cpu->ChangePrivilegeMode(cpu->Spsr_copy & 0x1F);
+                    LOAD_NZCVT;
+                }
+            } else {
+                UPDATE_NFLAG(RD);
+                UPDATE_ZFLAG(RD);
+                UPDATE_CFLAG_WITH_SC;
             }
-        } else if (inst_cream->S) {
-            UPDATE_NFLAG(RD);
-            UPDATE_ZFLAG(RD);
-            UPDATE_CFLAG_WITH_SC;
         }
-        if (inst_cream->Rd == 15) {
+        if (inst_cream->Rd == 15) [[unlikely]] {
             INC_PC(sizeof(mov_inst));
             goto DISPATCH;
         }
@@ -3017,7 +3050,7 @@ RSB_INST: {
 
         bool carry;
         bool overflow;
-        RD = AddWithCarry(~rn_val, SHIFTER_OPERAND, 1, &carry, &overflow);
+        RD = AddWithCarryFast(~rn_val, SHIFTER_OPERAND_NO_CARRY, 1, carry, overflow);
 
         if (inst_cream->S && (inst_cream->Rd == 15)) {
             if (cpu->CurrentModeHasSPSR()) {
@@ -3051,7 +3084,7 @@ RSC_INST: {
 
         bool carry;
         bool overflow;
-        RD = AddWithCarry(~rn_val, SHIFTER_OPERAND, cpu->CFlag, &carry, &overflow);
+        RD = AddWithCarryFast(~rn_val, SHIFTER_OPERAND_NO_CARRY, cpu->CFlag, carry, overflow);
 
         if (inst_cream->S && (inst_cream->Rd == 15)) {
             if (cpu->CurrentModeHasSPSR()) {
@@ -3193,7 +3226,7 @@ SBC_INST: {
 
         bool carry;
         bool overflow;
-        RD = AddWithCarry(rn_val, ~SHIFTER_OPERAND, cpu->CFlag, &carry, &overflow);
+        RD = AddWithCarryFast(rn_val, ~SHIFTER_OPERAND_NO_CARRY, cpu->CFlag, carry, overflow);
 
         if (inst_cream->S && (inst_cream->Rd == 15)) {
             if (cpu->CurrentModeHasSPSR()) {
@@ -3769,20 +3802,44 @@ STM_INST: {
                 FastWrite32(cpu, fastmem_pages, addr, cpu->Reg[15] + 8);
             }
         } else {
-            for (unsigned int i = 0; i < 15; i++) {
-                if (BIT(inst_cream->inst, i)) {
-                    if (i == Rn)
-                        FastWrite32(cpu, fastmem_pages, addr, old_RN);
-                    else
-                        FastWrite32(cpu, fastmem_pages, addr, cpu->Reg[i]);
-
-                    addr += 4;
+            u32 reg_mask = BITS(inst, 0, 15);
+            if (reg_mask != 0) [[likely]] {
+                const u32 count = static_cast<u32>(std::popcount(reg_mask));
+                const u32 offset = addr & Memory::CITRA_PAGE_MASK;
+                if (fastmem_pages && !cpu->InBigEndianMode() &&
+                    offset + count * 4 <= Memory::CITRA_PAGE_SIZE) [[likely]] {
+                    u8* page = fastmem_pages[addr >> Memory::CITRA_PAGE_BITS];
+                    if (page) [[likely]] {
+                        u8* p = page + offset;
+                        u32 low_mask = reg_mask & 0x7FFFu;
+                        while (low_mask) {
+                            const u32 i = static_cast<u32>(std::countr_zero(low_mask));
+                            low_mask &= low_mask - 1;
+                            const u32 val = (i == Rn) ? old_RN : cpu->Reg[i];
+                            std::memcpy(p, &val, sizeof(u32));
+                            p += 4;
+                        }
+                        if (reg_mask & 0x8000u) {
+                            const u32 pc_val = cpu->Reg[15] + 8;
+                            std::memcpy(p, &pc_val, sizeof(u32));
+                        }
+                        addr += count * 4;
+                        reg_mask = 0;
+                    }
                 }
-            }
-
-            // Check PC reg
-            if (BIT(inst_cream->inst, 15)) {
-                FastWrite32(cpu, fastmem_pages, addr, cpu->Reg[15] + 8);
+                if (reg_mask != 0) {
+                    u32 low_mask = reg_mask & 0x7FFFu;
+                    while (low_mask) {
+                        const u32 i = static_cast<u32>(std::countr_zero(low_mask));
+                        low_mask &= low_mask - 1;
+                        FastWrite32(cpu, fastmem_pages, addr, (i == Rn) ? old_RN : cpu->Reg[i]);
+                        addr += 4;
+                    }
+                    // Check PC reg
+                    if (reg_mask & 0x8000u) {
+                        FastWrite32(cpu, fastmem_pages, addr, cpu->Reg[15] + 8);
+                    }
+                }
             }
         }
     }
@@ -4016,25 +4073,26 @@ SUB_INST: {
     if (inst_base->cond == ConditionCode::AL || CondPassed(cpu, inst_base->cond)) {
         sub_inst* const inst_cream = (sub_inst*)inst_base->component;
 
-        u32 rn_val = CHECK_READ_REG15_WA(cpu, inst_cream->Rn);
+        const u32 rn_val = CHECK_READ_REG15_WA(cpu, inst_cream->Rn);
+        const u32 op2 = SHIFTER_OPERAND_NO_CARRY;
+        const u32 res = rn_val - op2;
+        RD = res;
 
-        bool carry;
-        bool overflow;
-        RD = AddWithCarry(rn_val, ~SHIFTER_OPERAND, 1, &carry, &overflow);
-
-        if (inst_cream->S && (inst_cream->Rd == 15)) {
-            if (cpu->CurrentModeHasSPSR()) {
-                cpu->Cpsr = cpu->Spsr_copy;
-                cpu->ChangePrivilegeMode(cpu->Spsr_copy & 0x1F);
-                LOAD_NZCVT;
+        if (inst_cream->S) [[unlikely]] {
+            if (inst_cream->Rd == 15) {
+                if (cpu->CurrentModeHasSPSR()) {
+                    cpu->Cpsr = cpu->Spsr_copy;
+                    cpu->ChangePrivilegeMode(cpu->Spsr_copy & 0x1F);
+                    LOAD_NZCVT;
+                }
+            } else {
+                UPDATE_NFLAG(res);
+                UPDATE_ZFLAG(res);
+                cpu->CFlag = (rn_val >= op2) ? 1 : 0;
+                cpu->VFlag = (((rn_val ^ op2) & (rn_val ^ res)) >> 31) & 1;
             }
-        } else if (inst_cream->S) {
-            UPDATE_NFLAG(RD);
-            UPDATE_ZFLAG(RD);
-            cpu->CFlag = carry;
-            cpu->VFlag = overflow;
         }
-        if (inst_cream->Rd == 15) {
+        if (inst_cream->Rd == 15) [[unlikely]] {
             INC_PC(sizeof(sub_inst));
             goto DISPATCH;
         }
