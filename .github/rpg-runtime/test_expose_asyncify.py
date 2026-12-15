@@ -94,6 +94,15 @@ class ExposeAsyncifyTests(unittest.TestCase):
         self.assertIn("#ifdef __EMSCRIPTEN__", romfs_src)
         log_src = (REPO_ROOT / "src/common/logging/backend.cpp").read_text(encoding="utf-8")
         self.assertIn("CheckFilter(log_class, log_level)", log_src)
+        dyncom_src = (REPO_ROOT / "src/core/arm/dyncom/arm_dyncom.cpp").read_text(encoding="utf-8")
+        self.assertIn("if (current_page_table == page_table)", dyncom_src)
+        armstate_h = (REPO_ROOT / "src/core/arm/skyeye_common/armstate.h").read_text(encoding="utf-8")
+        self.assertIn("icache_l1_ptr", armstate_h)
+        armstate_cpp = (REPO_ROOT / "src/core/arm/skyeye_common/armstate.cpp").read_text(encoding="utf-8")
+        self.assertIn("defined(ANDROID) || defined(__EMSCRIPTEN__)", armstate_cpp)
+        interp_src = (REPO_ROOT / "src/core/arm/dyncom/arm_dyncom_interpreter.cpp").read_text(encoding="utf-8")
+        self.assertIn("ARM_DYNCOM_DISPATCH_SWITCH", interp_src)
+        self.assertIn("FastRead32(", interp_src)
 
     def test_main_thread_rewind_and_pthread_fd_read_and_fd_pread_bridge(self) -> None:
         patched = MOD.patch_payload(SAMPLE_JS).decode("utf-8")

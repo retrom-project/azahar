@@ -6,14 +6,24 @@
 #include "core/arm/skyeye_common/armsupp.h"
 #include "core/arm/skyeye_common/vfp/vfp.h"
 
-char trans_cache_buf[TRANS_CACHE_SIZE];
-size_t trans_cache_buf_top = 0;
+static char* active_trans_cache_buf = nullptr;
+static std::size_t* active_trans_cache_top = nullptr;
+static std::size_t active_trans_cache_capacity = 0;
+
+void SetActiveTransCache(char* buf, std::size_t* top, std::size_t capacity) {
+    active_trans_cache_buf = buf;
+    active_trans_cache_top = top;
+    active_trans_cache_capacity = capacity;
+}
 
 static void* AllocBuffer(std::size_t size) {
-    std::size_t start = trans_cache_buf_top;
-    trans_cache_buf_top += size;
-    ASSERT_MSG(trans_cache_buf_top <= TRANS_CACHE_SIZE, "Translation cache is full!");
-    return static_cast<void*>(&trans_cache_buf[start]);
+    ASSERT_MSG(active_trans_cache_buf != nullptr && active_trans_cache_top != nullptr,
+               "Active translation cache not set!");
+    std::size_t start = *active_trans_cache_top;
+    *active_trans_cache_top += size;
+    ASSERT_MSG(*active_trans_cache_top <= active_trans_cache_capacity,
+               "Translation cache is full!");
+    return static_cast<void*>(&active_trans_cache_buf[start]);
 }
 
 #define glue(x, y) x##y

@@ -41,7 +41,15 @@ runs on the `Core::Timing` applet event outside `InterpreterMainLoop`. Under
 `RunAsync` pthreads without triggering main-thread Asyncify suspends. Emscripten
 release builds also set the libretro log filter to `Level::Info` with
 `logging_initialized = true` and pre-format filtering to prevent hot-loop
-`LOG_DEBUG` stderr spam. `.github/rpg-runtime/expose-content-io-asyncify.py`
+`LOG_DEBUG` stderr spam. The generic `ARM_DynCom` interpreter also tracks
+`current_page_table` per core (skipping redundant `ClearInstructionCache()` on
+unchanged `SetPageTable()` calls), isolates a lazy 24 MiB `trans_cache_buf` and
+direct-mapped L1 + L2 `instruction_cache` per core, skips GDB breakpoint checks
+on Emscripten, uses a single WASM-friendly `switch` dispatch with block-boundary
+cycle checks, devirtualizes hot addressing/shifter helpers, and uses cached
+`PageTable::pointers` fastmem for little-endian intra-page RAM loads/stores with
+safe fallback on MMIO, non-`Memory` pages, and page crossings.
+`.github/rpg-runtime/expose-content-io-asyncify.py`
 exposes `Module.retromContentIOAsyncify` / `Module.retromWhenAsyncifyDone`,
 installs a rewind-safe `doReadv` (with `growMemViews()` refresh), suppresses
 premature `MainLoop.resume()` while `Module.retromContentIOStartupPending` is

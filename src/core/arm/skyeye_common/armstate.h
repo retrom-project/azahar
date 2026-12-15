@@ -17,8 +17,10 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <unordered_map>
+#include <vector>
 #include "common/common_types.h"
 #include "core/arm/skyeye_common/arm_regformat.h"
 #include "core/gdbstub/gdbstub.h"
@@ -252,9 +254,44 @@ public:
     unsigned bigendSig;
     unsigned syscallSig;
 
-    // TODO(bunnei): Move this cache to a better place - it should be per codeset (likely per
-    // process for our purposes), not per ARMul_State (which tracks CPU core state).
+    // Per-core instruction translation cache (lazily allocated per active core).
+    // L1 direct-mapped array provides O(1) branch dispatch; L2 unordered_map prevents
+    // hash-collision conflict misses from triggering redundant instruction decoding.
+    static constexpr std::size_t TRANS_CACHE_CAPACITY = 24 * 1024 * 1024;
+    static constexpr std::size_t TRANS_CACHE_BLOCK_HEADROOM = 128 * 1024;
+    static constexpr u32 ICACHE_L1_SIZE = 1u << 16;
+    static constexpr u32 ICACHE_L1_MASK = ICACHE_L1_SIZE - 1;
+    static constexpr u32 ICACHE_INVALID_PTR = 0xFFFFFFFFu;
+
+    std::vector<char> trans_cache_buf;
+    std::size_t trans_cache_buf_top = 0;
+    std::vector<u32> icache_l1_tag;
+    std::vector<u32> icache_l1_ptr;
     std::unordered_map<u32, std::size_t> instruction_cache;
+
+    static u32 MakeICacheKey(u32 pc, u32 tflag) {
+        return (pc & ~1u) | (tflag ? 1u : 0u);
+    }
+
+    static u32 MakeICacheSlot(u32 key) {
+        return ((key >> 1) ^ (key >> 17)) & ICACHE_L1_MASK;
+    }
+
+    void EnsureTransCache() {
+        if (trans_cache_buf.empty()) {
+            trans_cache_buf.resize(TRANS_CACHE_CAPACITY);
+            icache_l1_tag.assign(ICACHE_L1_SIZE, 0);
+            icache_l1_ptr.assign(ICACHE_L1_SIZE, ICACHE_INVALID_PTR);
+        }
+    }
+
+    void ClearInstructionCache() {
+        instruction_cache.clear();
+        trans_cache_buf_top = 0;
+        if (!icache_l1_ptr.empty()) {
+            std::fill(icache_l1_ptr.begin(), icache_l1_ptr.end(), ICACHE_INVALID_PTR);
+        }
+    }
 
 private:
     void ResetMPCoreCP15Registers();

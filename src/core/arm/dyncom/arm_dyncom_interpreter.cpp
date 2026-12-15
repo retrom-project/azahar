@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include "common/common_types.h"
 #include "common/logging/log.h"
 #include "common/microprofile.h"
@@ -846,9 +847,17 @@ static int InterpreterTranslateBlock(ARMul_State* cpu, std::size_t& bb_start, u3
     // Allocate memory and init InsCream
     // Go on next, until terminal instruction
     // Save start addr of basicblock in CreamCache
+    cpu->EnsureTransCache();
+    if (cpu->trans_cache_buf_top + ARMul_State::TRANS_CACHE_BLOCK_HEADROOM >
+        cpu->trans_cache_buf.size()) {
+        cpu->ClearInstructionCache();
+    }
+    SetActiveTransCache(cpu->trans_cache_buf.data(), &cpu->trans_cache_buf_top,
+                        cpu->trans_cache_buf.size());
+
     ARM_INST_PTR inst_base = nullptr;
     TransExtData ret = TransExtData::NON_BRANCH;
-    bb_start = trans_cache_buf_top;
+    bb_start = cpu->trans_cache_buf_top;
 
     u32 phys_addr = addr;
     u32 pc_start = cpu->Reg[15];
@@ -863,7 +872,11 @@ static int InterpreterTranslateBlock(ARMul_State* cpu, std::size_t& bb_start, u3
         ret = inst_base->br;
     };
 
-    cpu->instruction_cache[pc_start] = bb_start;
+    const u32 key = ARMul_State::MakeICacheKey(pc_start, cpu->TFlag);
+    cpu->instruction_cache[key] = bb_start;
+    const u32 slot = ARMul_State::MakeICacheSlot(key);
+    cpu->icache_l1_tag[slot] = key;
+    cpu->icache_l1_ptr[slot] = static_cast<u32>(bb_start);
 
     return KEEP_GOING;
 }
@@ -871,11 +884,18 @@ static int InterpreterTranslateBlock(ARMul_State* cpu, std::size_t& bb_start, u3
 static int InterpreterTranslateSingle(ARMul_State* cpu, std::size_t& bb_start, u32 addr) {
     MICROPROFILE_SCOPE(DynCom_Decode);
 
+    cpu->EnsureTransCache();
+    if (cpu->trans_cache_buf_top + ARMul_State::TRANS_CACHE_BLOCK_HEADROOM >
+        cpu->trans_cache_buf.size()) {
+        cpu->ClearInstructionCache();
+    }
+    SetActiveTransCache(cpu->trans_cache_buf.data(), &cpu->trans_cache_buf_top,
+                        cpu->trans_cache_buf.size());
+
     ARM_INST_PTR inst_base = nullptr;
-    bb_start = trans_cache_buf_top;
+    bb_start = cpu->trans_cache_buf_top;
 
     u32 phys_addr = addr;
-    u32 pc_start = cpu->Reg[15];
 
     InterpreterTranslateInstruction(cpu, phys_addr, inst_base);
 
@@ -883,9 +903,128 @@ static int InterpreterTranslateSingle(ARMul_State* cpu, std::size_t& bb_start, u
         inst_base->br = TransExtData::SINGLE_STEP;
     }
 
-    cpu->instruction_cache[pc_start] = bb_start;
-
     return KEEP_GOING;
+}
+
+static inline unsigned int EvalShifterOperand(ARMul_State* cpu, shtop_fp_t fn,
+                                              unsigned int sht_oper) {
+    if (fn == DPO(Immediate)) [[likely]] {
+        return DPO(Immediate)(cpu, sht_oper);
+    }
+    if (fn == DPO(Register)) {
+        return DPO(Register)(cpu, sht_oper);
+    }
+    if (fn == DPO(LogicalShiftLeftByImmediate)) {
+        return DPO(LogicalShiftLeftByImmediate)(cpu, sht_oper);
+    }
+    if (fn == DPO(LogicalShiftRightByImmediate)) {
+        return DPO(LogicalShiftRightByImmediate)(cpu, sht_oper);
+    }
+    return fn(cpu, sht_oper);
+}
+
+static inline void EvalAddressingOp(ARMul_State* cpu, get_addr_fp_t fn, unsigned int inst,
+                                    unsigned int& virt_addr) {
+    if (fn == LnSWoUB(ImmediateOffset)) [[likely]] {
+        LnSWoUB(ImmediateOffset)(cpu, inst, virt_addr);
+        return;
+    }
+    if (fn == LnSWoUB(ImmediatePreIndexed)) {
+        LnSWoUB(ImmediatePreIndexed)(cpu, inst, virt_addr);
+        return;
+    }
+    if (fn == LnSWoUB(ImmediatePostIndexed)) {
+        LnSWoUB(ImmediatePostIndexed)(cpu, inst, virt_addr);
+        return;
+    }
+    if (fn == LnSWoUB(RegisterOffset)) {
+        LnSWoUB(RegisterOffset)(cpu, inst, virt_addr);
+        return;
+    }
+    if (fn == LdnStM(IncrementAfter)) {
+        LdnStM(IncrementAfter)(cpu, inst, virt_addr);
+        return;
+    }
+    if (fn == LdnStM(DecrementBefore)) {
+        LdnStM(DecrementBefore)(cpu, inst, virt_addr);
+        return;
+    }
+    fn(cpu, inst, virt_addr);
+}
+
+static inline u8 FastRead8(const ARMul_State* cpu, u8* const* fastmem_pages, u32 addr) {
+    if (fastmem_pages) [[likely]] {
+        const u8* page = fastmem_pages[addr >> Memory::CITRA_PAGE_BITS];
+        if (page) [[likely]] {
+            return page[addr & Memory::CITRA_PAGE_MASK];
+        }
+    }
+    return cpu->ReadMemory8(addr);
+}
+
+static inline u16 FastRead16(const ARMul_State* cpu, u8* const* fastmem_pages, u32 addr) {
+    const u32 offset = addr & Memory::CITRA_PAGE_MASK;
+    if (fastmem_pages && !cpu->InBigEndianMode() &&
+        offset <= Memory::CITRA_PAGE_SIZE - sizeof(u16)) [[likely]] {
+        const u8* page = fastmem_pages[addr >> Memory::CITRA_PAGE_BITS];
+        if (page) [[likely]] {
+            u16 value;
+            std::memcpy(&value, page + offset, sizeof(u16));
+            return value;
+        }
+    }
+    return cpu->ReadMemory16(addr);
+}
+
+static inline u32 FastRead32(const ARMul_State* cpu, u8* const* fastmem_pages, u32 addr) {
+    const u32 offset = addr & Memory::CITRA_PAGE_MASK;
+    if (fastmem_pages && !cpu->InBigEndianMode() &&
+        offset <= Memory::CITRA_PAGE_SIZE - sizeof(u32)) [[likely]] {
+        const u8* page = fastmem_pages[addr >> Memory::CITRA_PAGE_BITS];
+        if (page) [[likely]] {
+            u32 value;
+            std::memcpy(&value, page + offset, sizeof(u32));
+            return value;
+        }
+    }
+    return cpu->ReadMemory32(addr);
+}
+
+static inline void FastWrite8(ARMul_State* cpu, u8* const* fastmem_pages, u32 addr, u8 data) {
+    if (fastmem_pages) [[likely]] {
+        u8* page = fastmem_pages[addr >> Memory::CITRA_PAGE_BITS];
+        if (page) [[likely]] {
+            page[addr & Memory::CITRA_PAGE_MASK] = data;
+            return;
+        }
+    }
+    cpu->WriteMemory8(addr, data);
+}
+
+static inline void FastWrite16(ARMul_State* cpu, u8* const* fastmem_pages, u32 addr, u16 data) {
+    const u32 offset = addr & Memory::CITRA_PAGE_MASK;
+    if (fastmem_pages && !cpu->InBigEndianMode() &&
+        offset <= Memory::CITRA_PAGE_SIZE - sizeof(u16)) [[likely]] {
+        u8* page = fastmem_pages[addr >> Memory::CITRA_PAGE_BITS];
+        if (page) [[likely]] {
+            std::memcpy(page + offset, &data, sizeof(u16));
+            return;
+        }
+    }
+    cpu->WriteMemory16(addr, data);
+}
+
+static inline void FastWrite32(ARMul_State* cpu, u8* const* fastmem_pages, u32 addr, u32 data) {
+    const u32 offset = addr & Memory::CITRA_PAGE_MASK;
+    if (fastmem_pages && !cpu->InBigEndianMode() &&
+        offset <= Memory::CITRA_PAGE_SIZE - sizeof(u32)) [[likely]] {
+        u8* page = fastmem_pages[addr >> Memory::CITRA_PAGE_BITS];
+        if (page) [[likely]] {
+            std::memcpy(page + offset, &data, sizeof(u32));
+            return;
+        }
+    }
+    cpu->WriteMemory32(addr, data);
 }
 
 static int clz(unsigned int x) {
@@ -918,9 +1057,11 @@ MICROPROFILE_DEFINE(DynCom_Execute, "DynCom", "Execute", MP_RGB(255, 0, 0));
 unsigned InterpreterMainLoop(ARMul_State* cpu) {
     MICROPROFILE_SCOPE(DynCom_Execute);
 
+#if !defined(ANDROID) && !defined(__EMSCRIPTEN__)
     /// Nearest upcoming GDB code execution breakpoint, relative to the last dispatch's address.
     GDBStub::BreakpointAddress breakpoint_data;
     breakpoint_data.type = GDBStub::BreakpointType::None;
+#endif
 
 #undef RM
 #undef RS
@@ -938,17 +1079,17 @@ unsigned InterpreterMainLoop(ARMul_State* cpu) {
 #define RDLO cpu->Reg[inst_cream->RdLo]
 #define LINK_RTN_ADDR (cpu->Reg[14] = cpu->Reg[15] + 4)
 #define SET_PC (cpu->Reg[15] = cpu->Reg[15] + 8 + inst_cream->signed_immed_24)
-#define SHIFTER_OPERAND inst_cream->shtop_func(cpu, inst_cream->shifter_operand)
+#define SHIFTER_OPERAND EvalShifterOperand(cpu, inst_cream->shtop_func, inst_cream->shifter_operand)
 
 #define FETCH_INST                                                                                 \
     if (inst_base->br != TransExtData::NON_BRANCH)                                                 \
         goto DISPATCH;                                                                             \
-    inst_base = (arm_inst*)&trans_cache_buf[ptr]
+    inst_base = (arm_inst*)&trans_buf[ptr]
 
 #define INC_PC(l) ptr += sizeof(arm_inst) + l
 #define INC_PC_STUB ptr += sizeof(arm_inst)
 
-#ifdef ANDROID
+#if defined(ANDROID) || defined(__EMSCRIPTEN__)
 #define GDB_BP_CHECK
 #else
 #define GDB_BP_CHECK                                                                               \
@@ -965,21 +1106,9 @@ unsigned InterpreterMainLoop(ARMul_State* cpu) {
     }
 #endif
 
-// GCC and Clang have a C++ extension to support a lookup table of labels. Otherwise, fallback to a
-// clunky switch statement.
-#if defined __GNUC__ || (defined __clang__ && !defined _MSC_VER)
-#define GOTO_NEXT_INST                                                                             \
-    GDB_BP_CHECK;                                                                                  \
-    if (num_instrs >= cpu->NumInstrsToExecute)                                                     \
-        goto END;                                                                                  \
-    num_instrs++;                                                                                  \
-    goto* InstLabel[inst_base->idx]
-#else
-#define GOTO_NEXT_INST                                                                             \
-    GDB_BP_CHECK;                                                                                  \
-    if (num_instrs >= cpu->NumInstrsToExecute)                                                     \
-        goto END;                                                                                  \
-    num_instrs++;                                                                                  \
+// GCC and Clang have a C++ extension to support a lookup table of labels. On WebAssembly,
+// computed-goto lowers to irreducible CFG bloat; use a single switch dispatch loop instead.
+#define ARM_DYNCOM_DISPATCH_SWITCH                                                                 \
     switch (inst_base->idx) {                                                                      \
     case 0:                                                                                        \
         goto VMLA_INST;                                                                            \
@@ -1392,6 +1521,23 @@ unsigned InterpreterMainLoop(ARMul_State* cpu) {
     case 204:                                                                                      \
         goto END;                                                                                  \
     }
+
+#ifdef __EMSCRIPTEN__
+#define GOTO_NEXT_INST goto NEXT_INST
+#elif defined __GNUC__ || (defined __clang__ && !defined _MSC_VER)
+#define GOTO_NEXT_INST                                                                             \
+    GDB_BP_CHECK;                                                                                  \
+    if (num_instrs >= cpu->NumInstrsToExecute)                                                     \
+        goto END;                                                                                  \
+    num_instrs++;                                                                                  \
+    goto* InstLabel[inst_base->idx]
+#else
+#define GOTO_NEXT_INST                                                                             \
+    GDB_BP_CHECK;                                                                                  \
+    if (num_instrs >= cpu->NumInstrsToExecute)                                                     \
+        goto END;                                                                                  \
+    num_instrs++;                                                                                  \
+    ARM_DYNCOM_DISPATCH_SWITCH
 #endif
 
 #define UPDATE_NFLAG(dst) (cpu->NFlag = BIT(dst, 31) ? 1 : 0)
@@ -1412,7 +1558,7 @@ unsigned InterpreterMainLoop(ARMul_State* cpu) {
 
 // GCC and Clang have a C++ extension to support a lookup table of labels. Otherwise, fallback
 // to a clunky switch statement.
-#if defined __GNUC__ || defined __clang__
+#if (defined __GNUC__ || defined __clang__) && !defined(__EMSCRIPTEN__)
     void* InstLabel[] = {&&VMLA_INST,
                          &&VMLS_INST,
                          &&VNMLA_INST,
@@ -1625,9 +1771,27 @@ unsigned InterpreterMainLoop(ARMul_State* cpu) {
     unsigned int num_instrs = 0;
 
     std::size_t ptr;
+    cpu->EnsureTransCache();
+    char* const trans_buf = cpu->trans_cache_buf.data();
+    u32* const icache_tag = cpu->icache_l1_tag.data();
+    u32* const icache_ptr = cpu->icache_l1_ptr.data();
+    std::shared_ptr<Memory::PageTable> current_page_table = cpu->memory.GetCurrentPageTable();
+    u8* const* fastmem_pages =
+#if defined(ANDROID) || defined(__EMSCRIPTEN__)
+        current_page_table ? current_page_table->GetPointerArray().data() : nullptr;
+#else
+        (!GDBStub::IsServerEnabled() && current_page_table)
+            ? current_page_table->GetPointerArray().data()
+            : nullptr;
+#endif
 
     LOAD_NZCVT;
 DISPATCH: {
+#ifdef __EMSCRIPTEN__
+    if (num_instrs >= cpu->NumInstrsToExecute) {
+        goto END;
+    }
+#endif
     if (!cpu->NirqSig) {
         if (!(cpu->Cpsr & 0x80)) {
             goto END;
@@ -1639,19 +1803,30 @@ DISPATCH: {
     else
         cpu->Reg[15] &= 0xfffffffc;
 
-    // Find the cached instruction cream, otherwise translate it...
-    auto itr = cpu->instruction_cache.find(cpu->Reg[15]);
-    if (itr != cpu->instruction_cache.end()) {
-        ptr = itr->second;
-    } else if (cpu->NumInstrsToExecute != 1) {
-        if (InterpreterTranslateBlock(cpu, ptr, cpu->Reg[15]) == FETCH_EXCEPTION)
-            goto END;
-    } else {
+    // Find the cached instruction cream via O(1) L1 direct-mapped cache, falling back to L2 map
+    // (preventing conflict-miss re-decoding) and translating only on a true cache miss.
+    const u32 icache_key = ARMul_State::MakeICacheKey(cpu->Reg[15], cpu->TFlag);
+    const u32 icache_slot = ARMul_State::MakeICacheSlot(icache_key);
+    const u32 l1_ptr = icache_ptr[icache_slot];
+    if (l1_ptr != ARMul_State::ICACHE_INVALID_PTR && icache_tag[icache_slot] == icache_key &&
+        cpu->NumInstrsToExecute != 1) [[likely]] {
+        ptr = l1_ptr;
+    } else if (cpu->NumInstrsToExecute == 1) {
         if (InterpreterTranslateSingle(cpu, ptr, cpu->Reg[15]) == FETCH_EXCEPTION)
             goto END;
+    } else {
+        auto itr = cpu->instruction_cache.find(icache_key);
+        if (itr != cpu->instruction_cache.end()) {
+            ptr = itr->second;
+            icache_tag[icache_slot] = icache_key;
+            icache_ptr[icache_slot] = static_cast<u32>(ptr);
+        } else {
+            if (InterpreterTranslateBlock(cpu, ptr, cpu->Reg[15]) == FETCH_EXCEPTION)
+                goto END;
+        }
     }
 
-#ifndef ANDROID
+#if !defined(ANDROID) && !defined(__EMSCRIPTEN__)
     // Find breakpoint if one exists within the block
     if (GDBStub::IsConnected()) {
         breakpoint_data =
@@ -1659,9 +1834,16 @@ DISPATCH: {
     }
 #endif
 
-    inst_base = (arm_inst*)&trans_cache_buf[ptr];
-    GOTO_NEXT_INST;
+    inst_base = (arm_inst*)&trans_buf[ptr];
 }
+#ifdef __EMSCRIPTEN__
+NEXT_INST:
+    num_instrs++;
+    ARM_DYNCOM_DISPATCH_SWITCH
+    goto END;
+#else
+    GOTO_NEXT_INST;
+#endif
 ADC_INST: {
     if (inst_base->cond == ConditionCode::AL || CondPassed(cpu, inst_base->cond)) {
         adc_inst* const inst_cream = (adc_inst*)inst_base->component;
@@ -2032,36 +2214,36 @@ LDC_INST: {
 LDM_INST: {
     if (inst_base->cond == ConditionCode::AL || CondPassed(cpu, inst_base->cond)) {
         ldst_inst* inst_cream = (ldst_inst*)inst_base->component;
-        inst_cream->get_addr(cpu, inst_cream->inst, addr);
+        EvalAddressingOp(cpu, inst_cream->get_addr, inst_cream->inst, addr);
 
         unsigned int inst = inst_cream->inst;
         if (BIT(inst, 22) && !BIT(inst, 15)) {
             for (int i = 0; i < 13; i++) {
                 if (BIT(inst, i)) {
-                    cpu->Reg[i] = cpu->ReadMemory32(addr);
+                    cpu->Reg[i] = FastRead32(cpu, fastmem_pages, addr);
                     addr += 4;
                 }
             }
             if (BIT(inst, 13)) {
                 if (cpu->Mode == USER32MODE)
-                    cpu->Reg[13] = cpu->ReadMemory32(addr);
+                    cpu->Reg[13] = FastRead32(cpu, fastmem_pages, addr);
                 else
-                    cpu->Reg_usr[0] = cpu->ReadMemory32(addr);
+                    cpu->Reg_usr[0] = FastRead32(cpu, fastmem_pages, addr);
 
                 addr += 4;
             }
             if (BIT(inst, 14)) {
                 if (cpu->Mode == USER32MODE)
-                    cpu->Reg[14] = cpu->ReadMemory32(addr);
+                    cpu->Reg[14] = FastRead32(cpu, fastmem_pages, addr);
                 else
-                    cpu->Reg_usr[1] = cpu->ReadMemory32(addr);
+                    cpu->Reg_usr[1] = FastRead32(cpu, fastmem_pages, addr);
 
                 addr += 4;
             }
         } else if (!BIT(inst, 22)) {
             for (int i = 0; i < 16; i++) {
                 if (BIT(inst, i)) {
-                    unsigned int ret = cpu->ReadMemory32(addr);
+                    unsigned int ret = FastRead32(cpu, fastmem_pages, addr);
 
                     // For armv5t, should enter thumb when bits[0] is non-zero.
                     if (i == 15) {
@@ -2076,7 +2258,7 @@ LDM_INST: {
         } else if (BIT(inst, 22) && BIT(inst, 15)) {
             for (int i = 0; i < 15; i++) {
                 if (BIT(inst, i)) {
-                    cpu->Reg[i] = cpu->ReadMemory32(addr);
+                    cpu->Reg[i] = FastRead32(cpu, fastmem_pages, addr);
                     addr += 4;
                 }
             }
@@ -2087,7 +2269,7 @@ LDM_INST: {
                 LOAD_NZCVT;
             }
 
-            cpu->Reg[15] = cpu->ReadMemory32(addr);
+            cpu->Reg[15] = FastRead32(cpu, fastmem_pages, addr);
         }
 
         if (BIT(inst, 15)) {
@@ -2119,9 +2301,9 @@ SXTH_INST: {
 }
 LDR_INST: {
     ldst_inst* inst_cream = (ldst_inst*)inst_base->component;
-    inst_cream->get_addr(cpu, inst_cream->inst, addr);
+    EvalAddressingOp(cpu, inst_cream->get_addr, inst_cream->inst, addr);
 
-    unsigned int value = cpu->ReadMemory32(addr);
+    unsigned int value = FastRead32(cpu, fastmem_pages, addr);
     cpu->Reg[BITS(inst_cream->inst, 12, 15)] = value;
 
     if (BITS(inst_cream->inst, 12, 15) == 15) {
@@ -2140,9 +2322,9 @@ LDR_INST: {
 LDRCOND_INST: {
     if (CondPassed(cpu, inst_base->cond)) {
         ldst_inst* inst_cream = (ldst_inst*)inst_base->component;
-        inst_cream->get_addr(cpu, inst_cream->inst, addr);
+        EvalAddressingOp(cpu, inst_cream->get_addr, inst_cream->inst, addr);
 
-        unsigned int value = cpu->ReadMemory32(addr);
+        unsigned int value = FastRead32(cpu, fastmem_pages, addr);
         cpu->Reg[BITS(inst_cream->inst, 12, 15)] = value;
 
         if (BITS(inst_cream->inst, 12, 15) == 15) {
@@ -2183,9 +2365,9 @@ UXTAH_INST: {
 LDRB_INST: {
     if (inst_base->cond == ConditionCode::AL || CondPassed(cpu, inst_base->cond)) {
         ldst_inst* inst_cream = (ldst_inst*)inst_base->component;
-        inst_cream->get_addr(cpu, inst_cream->inst, addr);
+        EvalAddressingOp(cpu, inst_cream->get_addr, inst_cream->inst, addr);
 
-        cpu->Reg[BITS(inst_cream->inst, 12, 15)] = cpu->ReadMemory8(addr);
+        cpu->Reg[BITS(inst_cream->inst, 12, 15)] = FastRead8(cpu, fastmem_pages, addr);
     }
     cpu->Reg[15] += cpu->GetInstructionSize();
     INC_PC(sizeof(ldst_inst));
@@ -2216,12 +2398,12 @@ LDRD_INST: {
         ldst_inst* inst_cream = (ldst_inst*)inst_base->component;
         // Should check if RD is even-numbered, Rd != 14, addr[0:1] == 0, (CP15_reg1_U == 1 ||
         // addr[2] == 0)
-        inst_cream->get_addr(cpu, inst_cream->inst, addr);
+        EvalAddressingOp(cpu, inst_cream->get_addr, inst_cream->inst, addr);
 
         // The 3DS doesn't have LPAE (Large Physical Access Extension), so it
         // wouldn't do this as a single read.
-        cpu->Reg[BITS(inst_cream->inst, 12, 15) + 0] = cpu->ReadMemory32(addr);
-        cpu->Reg[BITS(inst_cream->inst, 12, 15) + 1] = cpu->ReadMemory32(addr + 4);
+        cpu->Reg[BITS(inst_cream->inst, 12, 15) + 0] = FastRead32(cpu, fastmem_pages, addr);
+        cpu->Reg[BITS(inst_cream->inst, 12, 15) + 1] = FastRead32(cpu, fastmem_pages, addr + 4);
 
         // No dispatch since this operation should not modify R15
     }
@@ -2291,9 +2473,9 @@ LDREXD_INST: {
 LDRH_INST: {
     if (inst_base->cond == ConditionCode::AL || CondPassed(cpu, inst_base->cond)) {
         ldst_inst* inst_cream = (ldst_inst*)inst_base->component;
-        inst_cream->get_addr(cpu, inst_cream->inst, addr);
+        EvalAddressingOp(cpu, inst_cream->get_addr, inst_cream->inst, addr);
 
-        cpu->Reg[BITS(inst_cream->inst, 12, 15)] = cpu->ReadMemory16(addr);
+        cpu->Reg[BITS(inst_cream->inst, 12, 15)] = FastRead16(cpu, fastmem_pages, addr);
     }
     cpu->Reg[15] += cpu->GetInstructionSize();
     INC_PC(sizeof(ldst_inst));
@@ -2303,8 +2485,8 @@ LDRH_INST: {
 LDRSB_INST: {
     if (inst_base->cond == ConditionCode::AL || CondPassed(cpu, inst_base->cond)) {
         ldst_inst* inst_cream = (ldst_inst*)inst_base->component;
-        inst_cream->get_addr(cpu, inst_cream->inst, addr);
-        unsigned int value = cpu->ReadMemory8(addr);
+        EvalAddressingOp(cpu, inst_cream->get_addr, inst_cream->inst, addr);
+        unsigned int value = FastRead8(cpu, fastmem_pages, addr);
         if (BIT(value, 7)) {
             value |= 0xffffff00;
         }
@@ -2318,9 +2500,9 @@ LDRSB_INST: {
 LDRSH_INST: {
     if (inst_base->cond == ConditionCode::AL || CondPassed(cpu, inst_base->cond)) {
         ldst_inst* inst_cream = (ldst_inst*)inst_base->component;
-        inst_cream->get_addr(cpu, inst_cream->inst, addr);
+        EvalAddressingOp(cpu, inst_cream->get_addr, inst_cream->inst, addr);
 
-        unsigned int value = cpu->ReadMemory16(addr);
+        unsigned int value = FastRead16(cpu, fastmem_pages, addr);
         if (BIT(value, 15)) {
             value |= 0xffff0000;
         }
@@ -3559,40 +3741,40 @@ STM_INST: {
         unsigned int Rn = BITS(inst, 16, 19);
         unsigned int old_RN = cpu->Reg[Rn];
 
-        inst_cream->get_addr(cpu, inst_cream->inst, addr);
+        EvalAddressingOp(cpu, inst_cream->get_addr, inst_cream->inst, addr);
         if (BIT(inst_cream->inst, 22) == 1) {
             for (int i = 0; i < 13; i++) {
                 if (BIT(inst_cream->inst, i)) {
-                    cpu->WriteMemory32(addr, cpu->Reg[i]);
+                    FastWrite32(cpu, fastmem_pages, addr, cpu->Reg[i]);
                     addr += 4;
                 }
             }
             if (BIT(inst_cream->inst, 13)) {
                 if (cpu->Mode == USER32MODE)
-                    cpu->WriteMemory32(addr, cpu->Reg[13]);
+                    FastWrite32(cpu, fastmem_pages, addr, cpu->Reg[13]);
                 else
-                    cpu->WriteMemory32(addr, cpu->Reg_usr[0]);
+                    FastWrite32(cpu, fastmem_pages, addr, cpu->Reg_usr[0]);
 
                 addr += 4;
             }
             if (BIT(inst_cream->inst, 14)) {
                 if (cpu->Mode == USER32MODE)
-                    cpu->WriteMemory32(addr, cpu->Reg[14]);
+                    FastWrite32(cpu, fastmem_pages, addr, cpu->Reg[14]);
                 else
-                    cpu->WriteMemory32(addr, cpu->Reg_usr[1]);
+                    FastWrite32(cpu, fastmem_pages, addr, cpu->Reg_usr[1]);
 
                 addr += 4;
             }
             if (BIT(inst_cream->inst, 15)) {
-                cpu->WriteMemory32(addr, cpu->Reg[15] + 8);
+                FastWrite32(cpu, fastmem_pages, addr, cpu->Reg[15] + 8);
             }
         } else {
             for (unsigned int i = 0; i < 15; i++) {
                 if (BIT(inst_cream->inst, i)) {
                     if (i == Rn)
-                        cpu->WriteMemory32(addr, old_RN);
+                        FastWrite32(cpu, fastmem_pages, addr, old_RN);
                     else
-                        cpu->WriteMemory32(addr, cpu->Reg[i]);
+                        FastWrite32(cpu, fastmem_pages, addr, cpu->Reg[i]);
 
                     addr += 4;
                 }
@@ -3600,7 +3782,7 @@ STM_INST: {
 
             // Check PC reg
             if (BIT(inst_cream->inst, 15)) {
-                cpu->WriteMemory32(addr, cpu->Reg[15] + 8);
+                FastWrite32(cpu, fastmem_pages, addr, cpu->Reg[15] + 8);
             }
         }
     }
@@ -3629,7 +3811,7 @@ SXTB_INST: {
 STR_INST: {
     if (inst_base->cond == ConditionCode::AL || CondPassed(cpu, inst_base->cond)) {
         ldst_inst* inst_cream = (ldst_inst*)inst_base->component;
-        inst_cream->get_addr(cpu, inst_cream->inst, addr);
+        EvalAddressingOp(cpu, inst_cream->get_addr, inst_cream->inst, addr);
 
         unsigned int reg = BITS(inst_cream->inst, 12, 15);
         unsigned int value = cpu->Reg[reg];
@@ -3637,7 +3819,7 @@ STR_INST: {
         if (reg == 15)
             value += 2 * cpu->GetInstructionSize();
 
-        cpu->WriteMemory32(addr, value);
+        FastWrite32(cpu, fastmem_pages, addr, value);
     }
     cpu->Reg[15] += cpu->GetInstructionSize();
     INC_PC(sizeof(ldst_inst));
@@ -3669,9 +3851,9 @@ UXTAB_INST: {
 STRB_INST: {
     if (inst_base->cond == ConditionCode::AL || CondPassed(cpu, inst_base->cond)) {
         ldst_inst* inst_cream = (ldst_inst*)inst_base->component;
-        inst_cream->get_addr(cpu, inst_cream->inst, addr);
+        EvalAddressingOp(cpu, inst_cream->get_addr, inst_cream->inst, addr);
         unsigned int value = cpu->Reg[BITS(inst_cream->inst, 12, 15)] & 0xff;
-        cpu->WriteMemory8(addr, value);
+        FastWrite8(cpu, fastmem_pages, addr, static_cast<u8>(value));
     }
     cpu->Reg[15] += cpu->GetInstructionSize();
     INC_PC(sizeof(ldst_inst));
@@ -3698,12 +3880,12 @@ STRBT_INST: {
 STRD_INST: {
     if (inst_base->cond == ConditionCode::AL || CondPassed(cpu, inst_base->cond)) {
         ldst_inst* inst_cream = (ldst_inst*)inst_base->component;
-        inst_cream->get_addr(cpu, inst_cream->inst, addr);
+        EvalAddressingOp(cpu, inst_cream->get_addr, inst_cream->inst, addr);
 
         // The 3DS doesn't have the Large Physical Access Extension (LPAE)
         // so STRD wouldn't store these as a single write.
-        cpu->WriteMemory32(addr + 0, cpu->Reg[BITS(inst_cream->inst, 12, 15)]);
-        cpu->WriteMemory32(addr + 4, cpu->Reg[BITS(inst_cream->inst, 12, 15) + 1]);
+        FastWrite32(cpu, fastmem_pages, addr + 0, cpu->Reg[BITS(inst_cream->inst, 12, 15)]);
+        FastWrite32(cpu, fastmem_pages, addr + 4, cpu->Reg[BITS(inst_cream->inst, 12, 15) + 1]);
     }
     cpu->Reg[15] += cpu->GetInstructionSize();
     INC_PC(sizeof(ldst_inst));
@@ -3799,10 +3981,10 @@ STREXH_INST: {
 STRH_INST: {
     if (inst_base->cond == ConditionCode::AL || CondPassed(cpu, inst_base->cond)) {
         ldst_inst* inst_cream = (ldst_inst*)inst_base->component;
-        inst_cream->get_addr(cpu, inst_cream->inst, addr);
+        EvalAddressingOp(cpu, inst_cream->get_addr, inst_cream->inst, addr);
 
         unsigned int value = cpu->Reg[BITS(inst_cream->inst, 12, 15)] & 0xffff;
-        cpu->WriteMemory16(addr, value);
+        FastWrite16(cpu, fastmem_pages, addr, static_cast<u16>(value));
     }
     cpu->Reg[15] += cpu->GetInstructionSize();
     INC_PC(sizeof(ldst_inst));
@@ -3865,13 +4047,28 @@ SUB_INST: {
 SWI_INST: {
     if (inst_base->cond == ConditionCode::AL || CondPassed(cpu, inst_base->cond)) {
         swi_inst* const inst_cream = (swi_inst*)inst_base->component;
+        SAVE_NZCVT;
         cpu->system.GetRunningCore().GetTimer().AddTicks(num_instrs);
         cpu->NumInstrsToExecute =
             num_instrs >= cpu->NumInstrsToExecute ? 0 : cpu->NumInstrsToExecute - num_instrs;
         num_instrs = 0;
         Kernel::SVCContext{cpu->system}.CallSVC(inst_cream->num & 0xFFFF);
+        LOAD_NZCVT;
+        // Refresh cached page table in case the SVC switched address spaces, and re-dispatch so
+        // cache invalidation or PrepareReschedule() (NumInstrsToExecute == 0) takes effect safely.
+        current_page_table = cpu->memory.GetCurrentPageTable();
+        fastmem_pages =
+#if defined(ANDROID) || defined(__EMSCRIPTEN__)
+            current_page_table ? current_page_table->GetPointerArray().data() : nullptr;
+#else
+            (!GDBStub::IsServerEnabled() && current_page_table)
+                ? current_page_table->GetPointerArray().data()
+                : nullptr;
+#endif
         // The kernel would call ERET to get here, which clears exclusive memory state.
         cpu->UnsetExclusiveMemoryAddress();
+        cpu->Reg[15] += cpu->GetInstructionSize();
+        goto DISPATCH;
     }
 
     cpu->Reg[15] += cpu->GetInstructionSize();
