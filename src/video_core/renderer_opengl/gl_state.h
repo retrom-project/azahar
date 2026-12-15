@@ -176,6 +176,11 @@ public:
     /// Apply this state as the current OpenGL state
     void Apply() const;
 
+    /// Unconditionally resets OpenGL state and cur_state to OpenGLState defaults.
+    /// Used at libretro frontend/core boundaries where the frontend may mutate GL state
+    /// outside OpenGLState tracking (and must never inherit an Azahar VAO or FBO).
+    static void ResetToDefault();
+
     /// Resets any references to the given resource
     OpenGLState& ResetTexture(GLuint handle);
     OpenGLState& ResetSampler(GLuint handle);

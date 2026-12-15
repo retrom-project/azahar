@@ -60,6 +60,9 @@ public:
     /// Cleans up after video dumping is ended
     virtual void CleanupVideoDumping() {}
 
+    /// Resets any cached screen display texture handles back to renderer-owned textures.
+    virtual void ResetDisplayTextures() {}
+
     /// This is called to notify the rendering backend of a surface change
     // if second == true then it is the second screen
     virtual void NotifySurfaceChanged(bool second) {}

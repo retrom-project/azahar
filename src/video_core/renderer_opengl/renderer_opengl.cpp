@@ -88,6 +88,13 @@ RendererOpenGL::RendererOpenGL(Core::System& system, Pica::PicaCore& pica_,
 
 RendererOpenGL::~RendererOpenGL() = default;
 
+void RendererOpenGL::ResetDisplayTextures() {
+    for (auto& screen_info : screen_infos) {
+        screen_info.display_texture = screen_info.texture.resource.handle;
+        screen_info.display_texcoords = Common::Rectangle<f32>(0.f, 0.f, 1.f, 1.f);
+    }
+}
+
 void RendererOpenGL::SwapBuffers() {
     system.perf_stats->StartSwap();
     // Maintain the rasterizer's state as a priority

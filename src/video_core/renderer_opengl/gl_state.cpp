@@ -2,6 +2,8 @@
 // Licensed under GPLv2 or any later version
 // Refer to the license.txt file included.
 
+#include <array>
+#include <utility>
 #include "common/common_types.h"
 #include "video_core/renderer_opengl/gl_state.h"
 #include "video_core/renderer_opengl/gl_vars.h"
@@ -361,6 +363,120 @@ void OpenGLState::Apply() const {
     }
 
     cur_state = *this;
+}
+
+void OpenGLState::ResetToDefault() {
+    if (!glad_glBindFramebuffer) {
+        cur_state = OpenGLState{};
+        return;
+    }
+
+    // Unbind VAO first so resetting GL_ELEMENT_ARRAY_BUFFER operates on default VAO 0
+    // and never mutates hw_vao's stored index buffer binding.
+    if (glad_glBindVertexArray) {
+        glBindVertexArray(0);
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glUseProgram(0);
+#if !defined(__EMSCRIPTEN__)
+    if (cur_state.draw.program_pipeline != 0 && glad_glBindProgramPipeline) {
+        glBindProgramPipeline(0);
+    }
+#endif
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+    glBindBuffer(GL_UNIFORM_BUFFER, 0);
+    glBindRenderbuffer(GL_RENDERBUFFER, 0);
+
+    glDisable(GL_CULL_FACE);
+    glCullFace(GL_BACK);
+    glFrontFace(GL_CCW);
+
+    glDisable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LESS);
+    glDepthMask(GL_TRUE);
+
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+
+    glDisable(GL_STENCIL_TEST);
+    glStencilFunc(GL_ALWAYS, 0, 0xFF);
+    glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+    glStencilMask(0xFF);
+
+    glEnable(GL_BLEND);
+    glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
+    glBlendFuncSeparate(GL_ONE, GL_ZERO, GL_ONE, GL_ZERO);
+    glBlendColor(0.0f, 0.0f, 0.0f, 0.0f);
+
+    if (!GLES) {
+        glDisable(GL_COLOR_LOGIC_OP);
+        glLogicOp(GL_COPY);
+    }
+
+    glDisable(GL_SCISSOR_TEST);
+
+    if (!GLES || GLAD_GL_EXT_clip_cull_distance) {
+        for (std::size_t i = 0; i < cur_state.clip_distance.size(); ++i) {
+            glDisable(GL_CLIP_DISTANCE0 + static_cast<GLenum>(i));
+        }
+    }
+
+    for (u32 i = 0; i < cur_state.texture_units.size(); ++i) {
+        glActiveTexture(TextureUnits::PicaTexture(static_cast<int>(i)).Enum());
+        glBindTexture(GL_TEXTURE_2D, 0);
+        if (cur_state.texture_units[i].target == GL_TEXTURE_CUBE_MAP) {
+            glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
+        }
+        if (glad_glBindSampler) {
+            glBindSampler(i, 0);
+        }
+    }
+
+#if defined(__EMSCRIPTEN__)
+    constexpr GLenum lut_texture_target = GL_TEXTURE_2D;
+#else
+    constexpr GLenum lut_texture_target = GL_TEXTURE_BUFFER;
+#endif
+    glActiveTexture(TextureUnits::TextureBufferLUT_LF.Enum());
+    glBindTexture(lut_texture_target, 0);
+    glActiveTexture(TextureUnits::TextureBufferLUT_RG.Enum());
+    glBindTexture(lut_texture_target, 0);
+    glActiveTexture(TextureUnits::TextureBufferLUT_RGBA.Enum());
+    glBindTexture(lut_texture_target, 0);
+
+    glActiveTexture(TextureUnits::TextureColorBuffer.Enum());
+    glBindTexture(GL_TEXTURE_2D, 0);
+
+#if !defined(__EMSCRIPTEN__)
+    if (cur_state.image_shadow_buffer != 0 && glad_glBindImageTexture) {
+        glBindImageTexture(ImageUnits::ShadowBuffer, 0, 0, GL_FALSE, 0, GL_READ_WRITE, GL_R32UI);
+    }
+    if (glad_glBindImageTexture) {
+        const std::array<std::pair<GLuint, GLuint>, 6> shadow_images = {{
+            {ImageUnits::ShadowTexturePX, cur_state.image_shadow_texture_px},
+            {ImageUnits::ShadowTextureNX, cur_state.image_shadow_texture_nx},
+            {ImageUnits::ShadowTexturePY, cur_state.image_shadow_texture_py},
+            {ImageUnits::ShadowTextureNY, cur_state.image_shadow_texture_ny},
+            {ImageUnits::ShadowTexturePZ, cur_state.image_shadow_texture_pz},
+            {ImageUnits::ShadowTextureNZ, cur_state.image_shadow_texture_nz},
+        }};
+        for (const auto& [unit, handle] : shadow_images) {
+            if (handle != 0) {
+                glBindImageTexture(unit, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_R32UI);
+            }
+        }
+    }
+#endif
+
+    glActiveTexture(GL_TEXTURE0);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+
+    // Leave viewport/scissor box values untouched in GL for the frontend, while resetting
+    // cur_state to default (0x0) so Azahar's next Apply() unconditionally re-syncs them.
+    cur_state = OpenGLState{};
 }
 
 OpenGLState& OpenGLState::ResetTexture(GLuint handle) {

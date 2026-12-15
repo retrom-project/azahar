@@ -42,6 +42,7 @@
 #endif
 #include "common/logging/backend.h"
 #include "common/logging/filter.h"
+#include "common/scope_exit.h"
 #include "common/settings.h"
 #include "common/string_util.h"
 #include "core/core.h"
@@ -314,12 +315,20 @@ void retro_run() {
     }
 
 #ifdef ENABLE_OPENGL
-    if (Settings::values.graphics_api.GetValue() == Settings::GraphicsAPI::OpenGL) {
-        // We can't assume that the frontend has been nice and preserved all OpenGL settings. Reset.
-        auto last_state = OpenGL::OpenGLState::GetCurState();
+    const bool is_opengl =
+        Settings::values.graphics_api.GetValue() == Settings::GraphicsAPI::OpenGL;
+    if (is_opengl) {
+        // Frontend (e.g. RetroArch gl2 screenshot/menu/overlay) may have mutated GL state.
         ResetGLState();
-        last_state.Apply();
     }
+    SCOPE_EXIT({
+        if (is_opengl) {
+            // Never return to RetroArch with an Azahar VAO/FBO bound: RetroArch's GL2/GLES2
+            // driver (e.g. cmd_take_screenshot / gl2_read_viewport) does not bind VAO 0 and
+            // would clobber sw_vao / hw_vao vertex attribute pointers and enable masks.
+            ResetGLState();
+        }
+    });
 #endif
 
     while (!emu_instance->emu_window->HasSubmittedFrame()) {
@@ -1085,6 +1094,19 @@ size_t retro_serialize_size() {
     if (!system.IsPoweredOn())
         return 0;
 
+#ifdef ENABLE_OPENGL
+    const bool is_opengl =
+        Settings::values.graphics_api.GetValue() == Settings::GraphicsAPI::OpenGL;
+    if (is_opengl) {
+        ResetGLState();
+    }
+    SCOPE_EXIT({
+        if (is_opengl) {
+            ResetGLState();
+        }
+    });
+#endif
+
     if (!DrainAsyncOperations(system, false)) {
         savestate.reset();
         return 0;
@@ -1114,6 +1136,19 @@ bool retro_unserialize(const void* data, size_t size) {
     auto& system = Core::System::GetInstance();
     if (!system.IsPoweredOn())
         return false;
+
+#ifdef ENABLE_OPENGL
+    const bool is_opengl =
+        Settings::values.graphics_api.GetValue() == Settings::GraphicsAPI::OpenGL;
+    if (is_opengl) {
+        ResetGLState();
+    }
+    SCOPE_EXIT({
+        if (is_opengl) {
+            ResetGLState();
+        }
+    });
+#endif
 
     if (!DrainAsyncOperations(system, true)) {
         return false;

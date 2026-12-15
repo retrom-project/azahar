@@ -22,35 +22,12 @@
 #include "video_core/renderer_software/renderer_software.h"
 
 #ifdef ENABLE_OPENGL
-/// LibRetro expects a "default" GL state.
+/// LibRetro expects a "default" GL state (with VAO 0, FBO 0, default pixel store).
 void ResetGLState() {
-    OpenGL::OpenGLState state{};
-    state.Apply();
-
-#if !defined(__EMSCRIPTEN__)
-    if (!Settings::values.use_gles) {
-        glLogicOp(GL_COPY);
+    OpenGL::OpenGLState::ResetToDefault();
+    if (glad_glDisable) {
+        glDisable(GL_DITHER);
     }
-#endif
-
-    glEnable(GL_DEPTH_TEST);
-    glDepthFunc(GL_LESS);
-    glDepthMask(GL_TRUE);
-    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    glDisable(GL_STENCIL_TEST);
-    glStencilFunc(GL_ALWAYS, 0, 0xFFFFFFFF);
-    glEnable(GL_BLEND);
-    glBlendFunc(GL_ONE, GL_ZERO);
-    glBlendEquation(GL_FUNC_ADD);
-    glBlendFuncSeparate(GL_ONE, GL_ZERO, GL_ONE, GL_ZERO);
-    glBlendColor(0, 0, 0, 0);
-#if !defined(__EMSCRIPTEN__)
-    glDisable(GL_COLOR_LOGIC_OP);
-#endif
-    glDisable(GL_DITHER);
-    glDisable(GL_CULL_FACE);
-    glCullFace(GL_BACK);
-    glActiveTexture(GL_TEXTURE0);
 }
 #endif
 
@@ -76,6 +53,9 @@ void EmuWindow_LibRetro::SwapBuffers() {
         }
         LibRetro::UploadVideoFrame(RETRO_HW_FRAME_BUFFER_VALID, static_cast<unsigned>(width),
                                    static_cast<unsigned>(height), 0);
+        // RetroArch's GL2/WebGL2 presentation mutates GL bindings outside OpenGLState.
+        // Force defaults back in sync before restoring Azahar's state.
+        ResetGLState();
         current_state.Apply();
 #endif
         break;

@@ -2,6 +2,8 @@
 // Licensed under GPLv2 or any later version
 // Refer to the license.txt file included.
 
+#include <algorithm>
+#include <cstring>
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "video_core/rasterizer_cache/pixel_format.h"
@@ -346,6 +348,127 @@ bool BlitHelper::ConvertRGBA4ToRGB5A1(Surface& source, Surface& dest,
     return true;
 #endif
 }
+
+#if defined(__EMSCRIPTEN__)
+bool BlitHelper::DownloadDepthToStaging(Surface& source,
+                                        const VideoCore::BufferTextureCopy& download,
+                                        std::span<u8> staging) {
+    if (d24s8_to_rgba8.handle == 0) {
+        return false;
+    }
+
+    const u32 width = download.texture_rect.GetWidth();
+    const u32 height = download.texture_rect.GetHeight();
+    if (width == 0 || height == 0) {
+        return true;
+    }
+
+    const std::size_t pixel_count =
+        static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
+    const std::size_t dst_bpp = source.pixel_format == VideoCore::PixelFormat::D16 ? 2 : 4;
+    if (staging.size() < pixel_count * dst_bpp) {
+        return false;
+    }
+
+    OpenGLState prev_state = OpenGLState::GetCurState();
+    SCOPE_EXIT({ prev_state.Apply(); });
+
+    if (!download_rgba_tex.handle || width > download_rgba_extent.width ||
+        height > download_rgba_extent.height) {
+        download_rgba_extent.width = std::max(download_rgba_extent.width, width);
+        download_rgba_extent.height = std::max(download_rgba_extent.height, height);
+        download_rgba_tex.Release();
+        download_rgba_tex.Create();
+        glActiveTexture(GL_TEXTURE15);
+        glBindTexture(GL_TEXTURE_2D, download_rgba_tex.handle);
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, download_rgba_extent.width,
+                       download_rgba_extent.height);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glActiveTexture(GL_TEXTURE0);
+    }
+
+    // Surface::Download already downscaled res_scale != 1 surfaces into Handle(0).
+    state.texture_units[0].texture_2d = source.Handle(0);
+    state.texture_units[0].sampler = nearest_sampler.handle;
+
+    const auto src_extent = source.RealExtent(false);
+    const auto& src_rect = download.texture_rect;
+
+    state.scissor.enabled = false;
+    state.draw.draw_framebuffer = draw_fbo.handle;
+    state.draw.read_framebuffer = draw_fbo.handle;
+    state.draw.shader_program = d24s8_to_rgba8.handle;
+    state.viewport.x = 0;
+    state.viewport.y = 0;
+    state.viewport.width = width;
+    state.viewport.height = height;
+    state.Apply();
+
+    if (d24s8_tex_scale_loc >= 0) {
+        glUniform2f(d24s8_tex_scale_loc,
+                    static_cast<float>(src_rect.right - src_rect.left) /
+                        static_cast<float>(src_extent.width),
+                    static_cast<float>(src_rect.top - src_rect.bottom) /
+                        static_cast<float>(src_extent.height));
+    }
+    if (d24s8_tex_offset_loc >= 0) {
+        glUniform2f(d24s8_tex_offset_loc,
+                    static_cast<float>(src_rect.left) / static_cast<float>(src_extent.width),
+                    static_cast<float>(src_rect.bottom) / static_cast<float>(src_extent.height));
+    }
+
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                           download_rgba_tex.handle, 0);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, 0, 0);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+
+    download_rgba_buffer.resize(pixel_count * 4);
+    glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, download_rgba_buffer.data());
+
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+
+    state.draw.read_framebuffer = 0;
+    state.texture_units[0].texture_2d = 0;
+    state.texture_units[0].sampler = linear_sampler.handle;
+
+    const u8* rgba = download_rgba_buffer.data();
+    switch (source.pixel_format) {
+    case VideoCore::PixelFormat::D24S8:
+        for (std::size_t i = 0; i < pixel_count; ++i) {
+            const u32 depth24 = (static_cast<u32>(rgba[i * 4 + 1]) << 16) |
+                                (static_cast<u32>(rgba[i * 4 + 2]) << 8) |
+                                static_cast<u32>(rgba[i * 4 + 3]);
+            const u32 packed = (depth24 << 8) | static_cast<u32>(rgba[i * 4 + 0]);
+            std::memcpy(staging.data() + i * 4, &packed, sizeof(packed));
+        }
+        return true;
+    case VideoCore::PixelFormat::D24:
+        for (std::size_t i = 0; i < pixel_count; ++i) {
+            const u32 depth24 = (static_cast<u32>(rgba[i * 4 + 1]) << 16) |
+                                (static_cast<u32>(rgba[i * 4 + 2]) << 8) |
+                                static_cast<u32>(rgba[i * 4 + 3]);
+            std::memcpy(staging.data() + i * 4, &depth24, sizeof(depth24));
+        }
+        return true;
+    case VideoCore::PixelFormat::D16:
+        for (std::size_t i = 0; i < pixel_count; ++i) {
+            const u32 depth24 = (static_cast<u32>(rgba[i * 4 + 1]) << 16) |
+                                (static_cast<u32>(rgba[i * 4 + 2]) << 8) |
+                                static_cast<u32>(rgba[i * 4 + 3]);
+            const u16 depth16 =
+                static_cast<u16>((static_cast<u64>(depth24) * 65535u + 8388607u) / 16777215u);
+            std::memcpy(staging.data() + i * 2, &depth16, sizeof(depth16));
+        }
+        return true;
+    default:
+        return false;
+    }
+}
+#endif
 
 bool BlitHelper::Filter(Surface& surface, const VideoCore::TextureBlit& blit) {
 #if defined(__EMSCRIPTEN__)

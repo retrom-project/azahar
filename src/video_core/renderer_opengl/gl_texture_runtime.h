@@ -91,6 +91,9 @@ private:
     const Driver& driver;
     BlitHelper blit_helper;
     std::vector<u8> staging_buffer;
+#if defined(__EMSCRIPTEN__)
+    std::vector<u8> download_rgba_buffer;
+#endif
     std::array<OGLFramebuffer, 3> draw_fbos;
     std::array<OGLFramebuffer, 3> read_fbos;
 };

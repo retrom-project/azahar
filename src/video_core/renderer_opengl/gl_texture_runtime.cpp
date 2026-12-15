@@ -2,6 +2,8 @@
 // Licensed under GPLv2 or any later version
 // Refer to the license.txt file included.
 
+#include <cstring>
+#include "common/color.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "video_core/custom_textures/material.h"
@@ -396,31 +398,39 @@ GLuint Surface::Handle(u32 index) const noexcept {
 
 GLuint Surface::CopyHandle() noexcept {
     if (!copy_texture.handle) {
+        glActiveTexture(TEMP_UNIT);
         copy_texture = MakeHandle(GL_TEXTURE_2D, GetScaledWidth(), GetScaledHeight(), levels, tuple,
                                   DebugName(true));
     }
 
+#if defined(__EMSCRIPTEN__)
+    const OpenGLState prev_state = OpenGLState::GetCurState();
+    SCOPE_EXIT({ prev_state.Apply(); });
+    OpenGLState state = prev_state;
+    state.scissor.enabled = false;
+    state.draw.read_framebuffer = runtime->read_fbos[0].handle;
+    state.draw.draw_framebuffer = runtime->draw_fbos[0].handle;
+    state.Apply();
     for (u32 level = 0; level < levels; level++) {
         const u32 width = GetScaledWidth() >> level;
         const u32 height = GetScaledHeight() >> level;
-#if defined(__EMSCRIPTEN__)
-        OGLFramebuffer read_fb;
-        OGLFramebuffer draw_fb;
-        read_fb.Create();
-        draw_fb.Create();
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fb.handle);
         glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
                                Handle(1), level);
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw_fb.handle);
         glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
                                copy_texture.handle, level);
         glBlitFramebuffer(0, 0, width, height, 0, 0, width, height, GL_COLOR_BUFFER_BIT,
                           GL_NEAREST);
+    }
+    glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
 #else
+    for (u32 level = 0; level < levels; level++) {
+        const u32 width = GetScaledWidth() >> level;
+        const u32 height = GetScaledHeight() >> level;
         glCopyImageSubData(Handle(1), GL_TEXTURE_2D, level, 0, 0, 0, copy_texture.handle,
                            GL_TEXTURE_2D, level, 0, 0, 0, width, height, 1);
-#endif
     }
+#endif
 
     return copy_texture.handle;
 }
@@ -500,7 +510,6 @@ void Surface::Download(const VideoCore::BufferTextureCopy& download,
 
     const u32 unscaled_width = download.texture_rect.GetWidth();
     const u32 unscaled_height = download.texture_rect.GetHeight();
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, unscaled_width);
 
     // Scale down upscaled data before downloading it
     if (res_scale != 1) {
@@ -518,7 +527,78 @@ void Surface::Download(const VideoCore::BufferTextureCopy& download,
         return;
     }
 
-    OpenGLState state = OpenGLState::GetCurState();
+#if defined(__EMSCRIPTEN__)
+    // Keep both PACK and UNPACK row length at 0: Emscripten's _glReadPixels uses
+    // GL.unpackRowLength to compute its JS typed-array view size, so leaking a non-zero
+    // GL_UNPACK_ROW_LENGTH causes subsequent wider glReadPixels calls (such as RetroArch
+    // screenshots) to fail with GL_INVALID_OPERATION.
+    glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    SCOPE_EXIT({
+        glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    });
+
+    if (type == SurfaceType::Depth || type == SurfaceType::DepthStencil) {
+        if (!runtime->blit_helper.DownloadDepthToStaging(*this, download, staging.mapped)) {
+            std::memset(staging.mapped.data(), 0, staging.mapped.size());
+        }
+        return;
+    }
+
+    const OpenGLState prev_state = OpenGLState::GetCurState();
+    SCOPE_EXIT({ prev_state.Apply(); });
+    OpenGLState state = prev_state;
+    state.scissor.enabled = false;
+    state.draw.read_framebuffer = runtime->read_fbos[FboIndex(type)].handle;
+    state.Apply();
+
+    Attach(GL_READ_FRAMEBUFFER, download.texture_level, 0, false);
+
+    // WebGL2 guarantees GL_RGBA + GL_UNSIGNED_BYTE across all backends (ANGLE D3D11, Metal,
+    // GL-EGL, SwiftShader) and avoids Emscripten's over-sized subarray on packed 16-bit types.
+    const bool pack_16bit = pixel_format == PixelFormat::RGB565 ||
+                            pixel_format == PixelFormat::RGB5A1 ||
+                            pixel_format == PixelFormat::RGBA4;
+    if (pack_16bit) {
+        const std::size_t pixel_count =
+            static_cast<std::size_t>(unscaled_width) * static_cast<std::size_t>(unscaled_height);
+        auto& rgba = runtime->download_rgba_buffer;
+        rgba.resize(pixel_count * 4);
+        glReadPixels(download.texture_rect.left, download.texture_rect.bottom, unscaled_width,
+                     unscaled_height, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+        for (std::size_t i = 0; i < pixel_count; ++i) {
+            const Common::Vec4<u8> color{rgba[i * 4 + 0], rgba[i * 4 + 1], rgba[i * 4 + 2],
+                                         rgba[i * 4 + 3]};
+            u8* dst = staging.mapped.data() + i * 2;
+            switch (pixel_format) {
+            case PixelFormat::RGB565:
+                Common::Color::EncodeRGB565(color, dst);
+                break;
+            case PixelFormat::RGB5A1:
+                Common::Color::EncodeRGB5A1(color, dst);
+                break;
+            case PixelFormat::RGBA4:
+                Common::Color::EncodeRGBA4(color, dst);
+                break;
+            default:
+                UNREACHABLE();
+            }
+        }
+    } else {
+        glReadPixels(download.texture_rect.left, download.texture_rect.bottom, unscaled_width,
+                     unscaled_height, GL_RGBA, GL_UNSIGNED_BYTE, staging.mapped.data());
+    }
+    glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+#else
+    glPixelStorei(GL_PACK_ROW_LENGTH, unscaled_width);
+    SCOPE_EXIT({ glPixelStorei(GL_PACK_ROW_LENGTH, 0); });
+
+    const OpenGLState prev_state = OpenGLState::GetCurState();
+    SCOPE_EXIT({ prev_state.Apply(); });
+    OpenGLState state = prev_state;
     state.scissor.enabled = false;
     state.draw.read_framebuffer = runtime->read_fbos[FboIndex(type)].handle;
     state.Apply();
@@ -529,8 +609,7 @@ void Surface::Download(const VideoCore::BufferTextureCopy& download,
     const auto& tuple = runtime->GetFormatTuple(pixel_format);
     glReadPixels(download.texture_rect.left, download.texture_rect.bottom, unscaled_width,
                  unscaled_height, tuple.format, tuple.type, staging.mapped.data());
-
-    glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+#endif
 }
 
 bool Surface::DownloadWithoutFbo(const VideoCore::BufferTextureCopy& download,
