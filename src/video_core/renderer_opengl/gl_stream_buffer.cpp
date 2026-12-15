@@ -15,7 +15,9 @@ namespace OpenGL {
 
 #if defined(__EMSCRIPTEN__)
 static GLenum FixupTarget(GLenum target) {
-    return target == GL_TEXTURE_BUFFER ? GL_ARRAY_BUFFER : target;
+    // Use GL_COPY_WRITE_BUFFER instead of GL_ARRAY_BUFFER so LUT texture buffer uploads
+    // never clobber the GL_ARRAY_BUFFER binding tracked by OpenGLState for vertex arrays.
+    return target == GL_TEXTURE_BUFFER ? GL_COPY_WRITE_BUFFER : target;
 }
 #endif
 
@@ -87,6 +89,9 @@ std::tuple<u8*, GLintptr, bool> OGLStreamBuffer::Map(GLsizeiptr size, GLintptr a
 
     bool invalidate = false;
     if (buffer_pos + size > buffer_size) {
+        // Orphan the WebGL2 buffer on wrap-around to avoid GPU sync stalls on in-flight draws.
+        glBindBuffer(gl_target, gl_buffer.handle);
+        glBufferData(gl_target, buffer_size, nullptr, GL_STREAM_DRAW);
         buffer_pos = 0;
         invalidate = true;
     }

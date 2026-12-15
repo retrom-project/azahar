@@ -9,6 +9,7 @@
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "video_core/renderer_opengl/gl_shader_util.h"
+#include "video_core/renderer_opengl/gl_state.h"
 #include "video_core/renderer_opengl/gl_vars.h"
 
 namespace OpenGL {
@@ -90,6 +91,12 @@ GLuint LoadShader(std::string_view source, GLenum type, const std::string& debug
         LOG_ERROR(Render_OpenGL, "Error compiling {} shader {}:\nNo log produced.", debug_type,
                   debug_name);
     }
+#if defined(__EMSCRIPTEN__)
+    if (result == GL_FALSE) {
+        glDeleteShader(shader_id);
+        return 0;
+    }
+#endif
     return shader_id;
 }
 
@@ -168,7 +175,7 @@ GLuint LoadProgram(bool separable_program, std::span<const GLuint> shaders,
         set_block("vs_pica_data", 0);
         set_block("vs_data", 1);
         set_block("fs_data", 2);
-        glUseProgram(0);
+        glUseProgram(OpenGLState::GetCurState().draw.shader_program);
     }
 #endif
 

@@ -2,6 +2,9 @@
 // Licensed under GPLv2 or any later version
 // Refer to the license.txt file included.
 
+#if defined(__EMSCRIPTEN__)
+#include <emscripten.h>
+#endif
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/literals.h"
@@ -82,6 +85,42 @@ GLenum MakeAttributeType(Pica::PipelineRegs::VertexAttributeFormat format) {
     return candidate;
 #endif
 }
+
+#if defined(__EMSCRIPTEN__)
+// Avoid dispatching decompiled PICA vertex shaders to CPU-emulated WebGL2 drivers
+// (e.g. SwiftShader/llvmpipe), where the WASM-SIMD software shader interpreter is ~25x faster.
+// Real hardware WebGL2 GPUs run hardware vertex shaders automatically. Test harnesses may set
+// `Module.retromForceWebGLHWShaders = true` to force hardware VS on software WebGL2 contexts.
+bool ShouldDisableWebGLHWVertexShaders() {
+    const int disable = EM_ASM_INT({
+        if (typeof Module !== 'undefined' && Module.retromForceWebGLHWShaders) {
+            return 0;
+        }
+        try {
+            var gl =
+                (typeof GL !== 'undefined' && GL.currentContext) ? GL.currentContext.GLctx : null;
+            if (!gl) {
+                return 0;
+            }
+            var renderer = '';
+            var dbg = gl.getExtension('WEBGL_debug_renderer_info');
+            if (dbg) {
+                renderer = String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || '');
+            }
+            if (!renderer) {
+                renderer = String(gl.getParameter(gl.RENDERER) || '');
+            }
+            return /swiftshader|llvmpipe|softpipe|software rasterizer|microsoft basic render driver/i
+                           .test(renderer)
+                       ? 1
+                       : 0;
+        } catch (e) {
+            return 0;
+        }
+    });
+    return disable != 0;
+}
+#endif
 
 } // Anonymous namespace
 
@@ -168,6 +207,14 @@ RasterizerOpenGL::RasterizerOpenGL(Memory::MemorySystem& memory, Pica::PicaCore&
     state.draw.vertex_array = hw_vao.handle;
     state.Apply();
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, index_buffer.GetHandle());
+
+#if defined(__EMSCRIPTEN__)
+    disable_webgl_hw_vs = ShouldDisableWebGLHWVertexShaders();
+    if (disable_webgl_hw_vs) {
+        LOG_INFO(Render_OpenGL,
+                 "Software WebGL2 renderer detected; using WASM-SIMD software vertex shaders");
+    }
+#endif
 
     glEnable(GL_BLEND);
 }
@@ -386,6 +433,15 @@ void RasterizerOpenGL::SetupVertexArray(u8* array_ptr, GLintptr buffer_offset,
             continue;
         }
 
+        const u32 src_stride = loader.byte_count;
+#if defined(__EMSCRIPTEN__)
+        // WebGL2 requires vertex attribute stride and offset to be multiples of the component type
+        // size (up to 4 bytes for GL_FLOAT).
+        const u32 aligned_stride = Common::AlignUp(src_stride, 4u);
+#else
+        const u32 aligned_stride = src_stride;
+#endif
+
         u32 offset = 0;
         for (u32 comp = 0; comp < loader.component_count && comp < 12; ++comp) {
             u32 attribute_index = loader.GetComponent(comp);
@@ -397,7 +453,7 @@ void RasterizerOpenGL::SetupVertexArray(u8* array_ptr, GLintptr buffer_offset,
                     u32 input_reg = regs.vs.GetRegisterForAttribute(attribute_index);
                     GLint size = vertex_attributes.GetNumElements(attribute_index);
                     GLenum type = MakeAttributeType(vertex_attributes.GetFormat(attribute_index));
-                    GLsizei stride = loader.byte_count;
+                    GLsizei stride = static_cast<GLsizei>(aligned_stride);
                     glVertexAttribPointer(input_reg, size, type, GL_FALSE, stride,
                                           reinterpret_cast<GLvoid*>(buffer_offset + offset));
                     enable_attributes[input_reg] = true;
@@ -413,16 +469,29 @@ void RasterizerOpenGL::SetupVertexArray(u8* array_ptr, GLintptr buffer_offset,
         }
 
         const PAddr data_addr =
-            base_address + loader.data_offset + (vs_input_index_min * loader.byte_count);
+            base_address + loader.data_offset + (vs_input_index_min * src_stride);
 
         const u32 vertex_num = vs_input_index_max - vs_input_index_min + 1;
-        const u32 data_size = loader.byte_count * vertex_num;
+        const u32 src_data_size = src_stride * vertex_num;
 
-        res_cache.FlushRegion(data_addr, data_size);
-        std::memcpy(array_ptr, memory.GetPhysicalPointer(data_addr), data_size);
+        res_cache.FlushRegion(data_addr, src_data_size);
+        const u8* src_ptr = memory.GetPhysicalPointer(data_addr);
+        if (aligned_stride == src_stride) {
+            std::memcpy(array_ptr, src_ptr, src_data_size);
+        } else {
+            for (u32 v = 0; v < vertex_num; ++v) {
+                std::memcpy(array_ptr + static_cast<std::size_t>(v) * aligned_stride,
+                            src_ptr + static_cast<std::size_t>(v) * src_stride, src_stride);
+            }
+        }
 
-        array_ptr += data_size;
-        buffer_offset += data_size;
+#if defined(__EMSCRIPTEN__)
+        const u32 advance = Common::AlignUp(aligned_stride * vertex_num, 4u);
+#else
+        const u32 advance = src_data_size;
+#endif
+        array_ptr += advance;
+        buffer_offset += advance;
     }
 
     for (std::size_t i = 0; i < enable_attributes.size(); ++i) {
@@ -459,6 +528,9 @@ bool RasterizerOpenGL::SetupGeometryShader() {
         return false;
     }
 
+#if defined(__EMSCRIPTEN__)
+    curr_shader_manager->UseTrivialGeometryShader();
+#else
     // Enable the quaternion fix-up geometry-shader only if we are actually doing per-fragment
     // lighting and care about proper quaternions. Otherwise just use standard vertex+fragment
     // shaders
@@ -467,22 +539,29 @@ bool RasterizerOpenGL::SetupGeometryShader() {
     } else {
         curr_shader_manager->UseFixedGeometryShader(regs);
     }
+#endif
 
     return true;
 }
 
 bool RasterizerOpenGL::AccelerateDrawBatch(bool is_indexed) {
 #if defined(__EMSCRIPTEN__)
-    (void)is_indexed;
-    return false;
-#else
+    if (disable_webgl_hw_vs) {
+        return false;
+    }
+#endif
     if (regs.pipeline.use_gs != Pica::PipelineRegs::UseGS::No) {
+#if defined(__EMSCRIPTEN__)
+        // WebGL2 lacks geometry shaders; fall back cleanly to the software shader pipeline.
+        return false;
+#else
         if (regs.pipeline.gs_config.mode != Pica::PipelineRegs::GSMode::Point) {
             return false;
         }
         if (regs.pipeline.triangle_topology != Pica::PipelineRegs::TriangleTopology::Shader) {
             return false;
         }
+#endif
     }
 
     if (!SetupVertexShader()) {
@@ -494,12 +573,16 @@ bool RasterizerOpenGL::AccelerateDrawBatch(bool is_indexed) {
     }
 
     return Draw(true, is_indexed);
-#endif
 }
 
 bool RasterizerOpenGL::AccelerateDrawBatchInternal(bool is_indexed) {
     const GLenum primitive_mode = MakePrimitiveMode(regs.pipeline.triangle_topology);
+#if defined(__EMSCRIPTEN__)
+    auto [vs_input_index_min, vs_input_index_max, vs_input_size] =
+        AnalyzeVertexArray(is_indexed, 4);
+#else
     auto [vs_input_index_min, vs_input_index_max, vs_input_size] = AnalyzeVertexArray(is_indexed);
+#endif
 
     if (vs_input_size > VERTEX_BUFFER_SIZE) {
         LOG_WARNING(Render_OpenGL, "Too large vertex input size {}", vs_input_size);
@@ -531,6 +614,32 @@ bool RasterizerOpenGL::AccelerateDrawBatchInternal(bool is_indexed) {
             memory.GetPhysicalPointer(regs.pipeline.vertex_attributes.GetPhysicalBaseAddress() +
                                       regs.pipeline.index_array.offset);
         std::tie(buffer_ptr, buffer_offset, std::ignore) = index_buffer.Map(index_buffer_size, 4);
+#if defined(__EMSCRIPTEN__)
+        // WebGL2 / OpenGL ES 3.0 lacks glDrawRangeElementsBaseVertex; rebase indices by
+        // -vs_input_index_min while copying into the stream index buffer.
+        if (vs_input_index_min == 0) {
+            std::memcpy(buffer_ptr, index_data, index_buffer_size);
+        } else if (index_u16) {
+            u16* dst = reinterpret_cast<u16*>(buffer_ptr);
+            const u16 base = static_cast<u16>(vs_input_index_min);
+            for (u32 i = 0; i < regs.pipeline.num_vertices; ++i) {
+                u16 raw_idx;
+                std::memcpy(&raw_idx, index_data + static_cast<std::size_t>(i) * 2, sizeof(u16));
+                dst[i] = static_cast<u16>(raw_idx - base);
+            }
+        } else {
+            const u8 base = static_cast<u8>(vs_input_index_min);
+            for (u32 i = 0; i < regs.pipeline.num_vertices; ++i) {
+                buffer_ptr[i] = static_cast<u8>(index_data[i] - base);
+            }
+        }
+        index_buffer.Unmap(index_buffer_size);
+
+        glDrawRangeElements(primitive_mode, 0, vs_input_index_max - vs_input_index_min,
+                            regs.pipeline.num_vertices,
+                            index_u16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE,
+                            reinterpret_cast<const void*>(buffer_offset));
+#else
         std::memcpy(buffer_ptr, index_data, index_buffer_size);
         index_buffer.Unmap(index_buffer_size);
 
@@ -538,6 +647,7 @@ bool RasterizerOpenGL::AccelerateDrawBatchInternal(bool is_indexed) {
             primitive_mode, vs_input_index_min, vs_input_index_max, regs.pipeline.num_vertices,
             index_u16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE,
             reinterpret_cast<const void*>(buffer_offset), -static_cast<GLint>(vs_input_index_min));
+#endif
     } else {
         glDrawArrays(primitive_mode, 0, regs.pipeline.num_vertices);
     }
@@ -889,7 +999,9 @@ void RasterizerOpenGL::SyncAndUploadLUTsLF() {
     }
 
     std::size_t bytes_used = 0;
+#if !defined(__EMSCRIPTEN__)
     glBindBuffer(GL_TEXTURE_BUFFER, texture_lf_buffer.GetHandle());
+#endif
     const auto [buffer, offset, invalidate] =
         texture_lf_buffer.Map(max_size, sizeof(Common::Vec4f));
 
@@ -940,7 +1052,9 @@ void RasterizerOpenGL::SyncAndUploadLUTs() {
     }
 
     std::size_t bytes_used = 0;
+#if !defined(__EMSCRIPTEN__)
     glBindBuffer(GL_TEXTURE_BUFFER, texture_buffer.GetHandle());
+#endif
     const auto [buffer, offset, invalidate] = texture_buffer.Map(max_size, sizeof(Common::Vec4f));
 
     if (invalidate) {

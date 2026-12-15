@@ -129,6 +129,9 @@ private:
     OGLTexture texture_buffer_lut_rg;
     OGLTexture texture_buffer_lut_rgba;
     bool emulate_minmax_blend{};
+#if defined(__EMSCRIPTEN__)
+    bool disable_webgl_hw_vs{};
+#endif
 };
 
 } // namespace OpenGL

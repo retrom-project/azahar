@@ -271,7 +271,11 @@ public:
         profile = Pica::Shader::Profile{
             .has_separable_shaders = separable,
             .has_clip_planes = driver.HasClipCullDistance(),
+#if defined(__EMSCRIPTEN__)
+            .has_geometry_shader = false,
+#else
             .has_geometry_shader = true,
+#endif
             .has_custom_border_color = true,
             .has_fragment_shader_interlock = driver.HasArbFragmentShaderInterlock(),
             // TODO: This extension requires GLSL 450 / OpenGL 4.5 context.
@@ -335,7 +339,12 @@ public:
 
         // Enable the geometry-shader only if we are actually doing per-fragment lighting
         // and care about proper quaternions. Otherwise just use standard vertex+fragment shaders.
+#if defined(__EMSCRIPTEN__)
+        // WebGL2 / OpenGL ES 3.0 does not support geometry shaders; emit vertex outputs directly.
+        const bool use_geometry_shader = false;
+#else
         const bool use_geometry_shader = !config.state.lighting_disable;
+#endif
 
         res.use_clip_planes = profile.has_clip_planes;
         res.use_geometry_shader = use_geometry_shader;
@@ -436,7 +445,14 @@ void ShaderProgramManager::ApplyTo(OpenGLState& state, bool accurate_mul) {
         state.draw.shader_program = 0;
         state.draw.program_pipeline = impl->pipeline.handle;
     } else {
+#if defined(__EMSCRIPTEN__)
+        // On non-separable WebGL2 (no GS, no program binary cache), key directly on the
+        // deduplicated (vs, fs) shader handles so configs sharing a compiled VS never relink.
+        const u64 unique_identifier = (static_cast<u64>(impl->current.vs) << 32) |
+                                      static_cast<u64>(impl->current.fs);
+#else
         const u64 unique_identifier = impl->current.GetConfigHash();
+#endif
         OGLProgram& cached_program = impl->program_cache[unique_identifier];
         if (cached_program.handle == 0) {
             cached_program.Create(false,
