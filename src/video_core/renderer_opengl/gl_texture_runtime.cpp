@@ -710,7 +710,11 @@ Sampler::Sampler(TextureRuntime&, VideoCore::SamplerParams params) {
     glSamplerParameteri(handle, GL_TEXTURE_WRAP_S, wrap_s);
     glSamplerParameteri(handle, GL_TEXTURE_WRAP_T, wrap_t);
 
+#if !defined(__EMSCRIPTEN__)
     glSamplerParameterfv(handle, GL_TEXTURE_BORDER_COLOR, gl_color.AsArray());
+#else
+    (void)gl_color;
+#endif
 
     glSamplerParameterf(handle, GL_TEXTURE_MIN_LOD, lod_min);
     glSamplerParameterf(handle, GL_TEXTURE_MAX_LOD, lod_max);

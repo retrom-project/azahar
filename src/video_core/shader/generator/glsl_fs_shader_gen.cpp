@@ -1340,10 +1340,10 @@ void FragmentModule::DefineBindingsGL() {
     // Uniform and texture buffers
     out += FSUniformBlockDef;
 #if defined(__EMSCRIPTEN__)
-    out += "uniform sampler2D texture_buffer_lut_lf;\n";
-    out += "uniform sampler2D texture_buffer_lut_rg;\n";
-    out += "uniform sampler2D texture_buffer_lut_rgba;\n";
-    out += "#define texelFetchBuf(s, i) texelFetch((s), ivec2((i), 0), 0)\n";
+    out += "uniform highp sampler2D texture_buffer_lut_lf;\n";
+    out += "uniform highp sampler2D texture_buffer_lut_rg;\n";
+    out += "uniform highp sampler2D texture_buffer_lut_rgba;\n";
+    out += "vec4 texelFetchBuf(highp sampler2D s, int i) { return texelFetch(s, ivec2(i & 255, i >> 8), 0); }\n";
     out += "float fma(float a, float b, float c) { return a * b + c; }\n";
     out += "vec2 fma(vec2 a, vec2 b, vec2 c) { return a * b + c; }\n";
     out += "vec3 fma(vec3 a, vec3 b, vec3 c) { return a * b + c; }\n";
