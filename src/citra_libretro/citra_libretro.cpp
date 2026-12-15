@@ -46,6 +46,7 @@
 #include "common/string_util.h"
 #include "core/core.h"
 #include "core/frontend/applets/default_applets.h"
+#include "core/frontend/applets/swkbd.h"
 #include "core/frontend/image_interface.h"
 #include "core/hle/kernel/kernel.h"
 #include "core/hle/kernel/memory.h"
@@ -95,8 +96,21 @@ void retro_init() {
     LibRetro::Input::Init();
 }
 
+#ifdef __EMSCRIPTEN__
+static void CloseRetromSoftwareKeyboard() {
+    EM_ASM({
+        if (typeof Module.retromCloseSoftwareKeyboard === "function") {
+            Module.retromCloseSoftwareKeyboard();
+        }
+    });
+}
+#endif
+
 void retro_deinit() {
     LOG_DEBUG(Frontend, "Shutting down core...");
+#ifdef __EMSCRIPTEN__
+    CloseRetromSoftwareKeyboard();
+#endif
     if (Core::System::GetInstance().IsPoweredOn()) {
         Core::System::GetInstance().Shutdown();
     }
@@ -854,6 +868,9 @@ static void context_destroy() {
 
 void retro_reset() {
     LOG_DEBUG(Frontend, "retro_reset");
+#ifdef __EMSCRIPTEN__
+    CloseRetromSoftwareKeyboard();
+#endif
     Core::System::GetInstance().Shutdown();
 #ifdef __EMSCRIPTEN__
     LibRetro::ClearAudioBuffer();
@@ -954,6 +971,9 @@ bool retro_load_game(const struct retro_game_info* info) {
 
 void retro_unload_game() {
     LOG_DEBUG(Frontend, "Unloading game...");
+#ifdef __EMSCRIPTEN__
+    CloseRetromSoftwareKeyboard();
+#endif
     Core::System::GetInstance().Shutdown();
 #ifdef __EMSCRIPTEN__
     LibRetro::ClearAudioBuffer();
@@ -1040,6 +1060,22 @@ extern "C" EMSCRIPTEN_KEEPALIVE int retrom_async_ops_pending(void) {
                ? 1
                : 0;
 }
+
+extern "C" EMSCRIPTEN_KEEPALIVE int retrom_swkbd_submit(const char* text, int button) {
+    auto& system = Core::System::GetInstance();
+    if (!system.IsPoweredOn()) {
+        return -1;
+    }
+    auto swkbd = system.GetSoftwareKeyboard();
+    if (!swkbd) {
+        return -1;
+    }
+    if (button < 0 || button > 255) {
+        return static_cast<int>(Frontend::ValidationError::ButtonOutOfRange);
+    }
+    const std::string value = text ? std::string{text} : std::string{};
+    return static_cast<int>(swkbd->Finalize(value, static_cast<u8>(button)));
+}
 #endif
 
 std::optional<std::vector<u8>> savestate = {};
@@ -1087,6 +1123,7 @@ bool retro_unserialize(const void* data, size_t size) {
     try {
         bool ok = system.LoadStateBuffer(std::move(buffer));
 #ifdef __EMSCRIPTEN__
+        CloseRetromSoftwareKeyboard();
         LibRetro::ClearAudioBuffer();
 #endif
         return ok;

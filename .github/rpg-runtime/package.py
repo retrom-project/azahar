@@ -14,6 +14,7 @@ REQUIRED_RETROM_EXPORTS = (
     "_retrom_state_load_begin",
     "_retrom_state_load_result",
     "_retrom_async_ops_pending",
+    "_retrom_swkbd_submit",
 )
 
 

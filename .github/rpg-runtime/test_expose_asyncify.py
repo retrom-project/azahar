@@ -75,28 +75,32 @@ class ExposeAsyncifyTests(unittest.TestCase):
                 MOD.patch_payload(SAMPLE_JS.replace(needle, b""))
 
     def test_verify_retrom_exports_checks_js_and_wasm_sections(self) -> None:
-        # Minimal valid WASM module with export section containing Xi, Yi, Zi, Wi.
+        # Minimal valid WASM module with export section containing Xi, Yi, Zi, Wi, Vi.
         export_entries = b"".join(
             bytes([len(name)]) + name.encode("ascii") + b"\x00\x00"
-            for name in ("Xi", "Yi", "Zi", "Wi")
+            for name in ("Xi", "Yi", "Zi", "Wi", "Vi")
         )
-        export_body = bytes([4]) + export_entries
+        export_body = bytes([5]) + export_entries
         wasm = b"\x00asm\x01\x00\x00\x00" + b"\x07" + bytes([len(export_body)]) + export_body
         js = (
             b'Module["_retrom_content_load_result"]=_retrom_content_load_result=wasmExports["Xi"];'
             b'Module["_retrom_state_load_begin"]=_retrom_state_load_begin=wasmExports["Yi"];'
             b'Module["_retrom_state_load_result"]=_retrom_state_load_result=wasmExports["Zi"];'
             b'Module["_retrom_async_ops_pending"]=_retrom_async_ops_pending=wasmExports["Wi"];'
+            b'Module["_retrom_swkbd_submit"]=_retrom_swkbd_submit=wasmExports["Vi"];'
         )
         PKG_MOD.verify_retrom_exports(js, wasm)
         with self.assertRaisesRegex(RuntimeError, "RETROM_JS_EXPORT_MISSING:_retrom_async_ops_pending"):
             PKG_MOD.verify_retrom_exports(js.replace(b"_retrom_async_ops_pending", b"_other"), wasm)
         with self.assertRaisesRegex(RuntimeError, "RETROM_WASM_EXPORT_MISSING:_retrom_async_ops_pending:ZZ"):
             PKG_MOD.verify_retrom_exports(js.replace(b'wasmExports["Wi"]', b'wasmExports["ZZ"]'), wasm)
+        with self.assertRaisesRegex(RuntimeError, "RETROM_JS_EXPORT_MISSING:_retrom_swkbd_submit"):
+            PKG_MOD.verify_retrom_exports(js.replace(b"_retrom_swkbd_submit", b"_other"), wasm)
 
     def test_link_mk_exports_retrom_async_ops_pending(self) -> None:
         link_mk = (REPO_ROOT / ".github/retrom/link.mk").read_text(encoding="utf-8")
         self.assertIn("_retrom_async_ops_pending", link_mk)
+        self.assertIn("_retrom_swkbd_submit", link_mk)
         self.assertIn("-s ASYNCIFY_REMOVE=", link_mk)
         self.assertIn("InterpreterMainLoop*", link_mk)
         self.assertIn("InterpreterTranslate*", link_mk)
@@ -104,6 +108,11 @@ class ExposeAsyncifyTests(unittest.TestCase):
             self.assertNotIn(forbidden, link_mk)
         core_src = (REPO_ROOT / "src/citra_libretro/citra_libretro.cpp").read_text(encoding="utf-8")
         self.assertIn("int retrom_async_ops_pending(void)", core_src)
+        self.assertIn("int retrom_swkbd_submit(const char* text, int button)", core_src)
+        self.assertIn("retromCloseSoftwareKeyboard", core_src)
+        swkbd_src = (REPO_ROOT / "src/core/frontend/applets/swkbd.cpp").read_text(encoding="utf-8")
+        self.assertIn("retromOpenSoftwareKeyboard", swkbd_src)
+        self.assertIn("retromShowSoftwareKeyboardError", swkbd_src)
         self.assertIn("log_filter(Common::Log::Level::Info)", core_src)
         self.assertIn("LibRetro::FlushAudio()", core_src)
         env_src = (REPO_ROOT / "src/citra_libretro/environment.cpp").read_text(encoding="utf-8")
