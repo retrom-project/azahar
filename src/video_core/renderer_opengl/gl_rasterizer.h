@@ -102,6 +102,10 @@ private:
     /// Setup geometry shader for AccelerateDrawBatch
     bool SetupGeometryShader();
 
+#if defined(__EMSCRIPTEN__)
+    void FlushPendingBatch();
+#endif
+
 private:
     Driver& driver;
     OpenGLState state;
@@ -131,6 +135,7 @@ private:
     bool emulate_minmax_blend{};
 #if defined(__EMSCRIPTEN__)
     bool disable_webgl_hw_vs{};
+    bool drawing_batch{};
 #endif
 };
 

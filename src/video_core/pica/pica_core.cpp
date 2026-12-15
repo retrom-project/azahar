@@ -132,7 +132,48 @@ void PicaCore::ProcessCmdList(PAddr list, u32 size, bool ignore_list) {
             WriteInternalReg(cmd, extra_value, header.parameter_mask, stop_requested);
         }
     }
+#if defined(__EMSCRIPTEN__)
+    FlushDeferredTriangles();
+#endif
 }
+
+#if defined(__EMSCRIPTEN__)
+void PicaCore::FlushDeferredTriangles() {
+    if (!has_deferred_triangles) {
+        return;
+    }
+    has_deferred_triangles = false;
+    deferred_vertex_estimate = 0;
+    if (rasterizer) {
+        rasterizer->DrawTriangles();
+    }
+}
+
+bool PicaCore::CanDeferSmallDraw() const {
+    constexpr u32 SMALL_DRAW_MAX_VERTICES = 24;
+    if (regs.internal.pipeline.num_vertices == 0 ||
+        regs.internal.pipeline.num_vertices > SMALL_DRAW_MAX_VERTICES) {
+        return false;
+    }
+    if (regs.internal.pipeline.use_gs != PipelineRegs::UseGS::No) {
+        return false;
+    }
+    if (regs.internal.framebuffer.IsShadowRendering()) {
+        return false;
+    }
+    // Avoid coalescing across self-feedback draws (color target also bound as a sampled texture).
+    const PAddr color_addr = regs.internal.framebuffer.framebuffer.GetColorBufferPhysicalAddress();
+    if (color_addr != 0) {
+        const auto textures = regs.internal.texturing.GetTextures();
+        for (const auto& tex : textures) {
+            if (tex.enabled && tex.config.GetPhysicalAddress() == color_addr) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+#endif
 
 static bool any_byte_match(u32 a, u32 b) {
     return ((a & 0xFF) == (b & 0xFF)) || (((a >> 8) & 0xFF) == ((b >> 8) & 0xFF)) ||
@@ -158,7 +199,23 @@ void PicaCore::WriteInternalReg(u32 id, u32 value, u32 mask, bool& stop_requeste
     // TODO: Figure out how register masking acts on e.g. vs.uniform_setup.set_value
     const u32 old_value = regs.internal.reg_array[id];
     const u32 write_mask = ExpandBitsToBytes[mask];
-    regs.internal.reg_array[id] = (old_value & ~write_mask) | (value & write_mask);
+    const u32 new_value = (old_value & ~write_mask) | (value & write_mask);
+#if defined(__EMSCRIPTEN__)
+    if (has_deferred_triangles && id < PICA_REG_INDEX(pipeline)) {
+        const bool always_flush =
+            id == PICA_REG_INDEX(irq_request) ||
+            (id >= PICA_REG_INDEX(lighting.lut_data[0]) &&
+             id <= PICA_REG_INDEX(lighting.lut_data[7])) ||
+            (id >= PICA_REG_INDEX(texturing.fog_lut_data[0]) &&
+             id <= PICA_REG_INDEX(texturing.fog_lut_data[7])) ||
+            (id >= PICA_REG_INDEX(texturing.proctex_lut_data[0]) &&
+             id <= PICA_REG_INDEX(texturing.proctex_lut_data[7]));
+        if (always_flush || new_value != old_value) {
+            FlushDeferredTriangles();
+        }
+    }
+#endif
+    regs.internal.reg_array[id] = new_value;
 
     // Track register write.
     DebugUtils::OnPicaRegWrite(id, mask, regs.internal.reg_array[id]);
@@ -514,6 +571,10 @@ void PicaCore::DrawImmediate() {
 
     // Flush the immediate triangle.
     rasterizer->DrawTriangles();
+#if defined(__EMSCRIPTEN__)
+    has_deferred_triangles = false;
+    deferred_vertex_estimate = 0;
+#endif
     immediate.current_attribute = 0;
 
     if (debug_context) {
@@ -528,6 +589,25 @@ void PicaCore::DrawArrays(bool is_indexed) {
     if (debug_context) {
         debug_context->OnEvent(DebugContext::Event::IncomingPrimitiveBatch, nullptr);
     }
+
+#if defined(__EMSCRIPTEN__)
+    if (CanDeferSmallDraw()) {
+        // Coalesce consecutive small UI/glyph/sprite quads on the WASM-SIMD software VS path so
+        // identical fragment/FBO/texture state batches into a single WebGL2 draw call.
+        LoadVertices(is_indexed);
+        has_deferred_triangles = true;
+        deferred_vertex_estimate += regs.internal.pipeline.num_vertices * 3;
+        constexpr u32 MAX_DEFERRED_VERTICES = 12000;
+        if (deferred_vertex_estimate >= MAX_DEFERRED_VERTICES) {
+            FlushDeferredTriangles();
+        }
+        if (debug_context) {
+            debug_context->OnEvent(DebugContext::Event::FinishedPrimitiveBatch, nullptr);
+        }
+        return;
+    }
+    FlushDeferredTriangles();
+#endif
 
     const bool accelerate_draw = [this] {
         // Geometry shaders cannot be accelerated due to register preservation.

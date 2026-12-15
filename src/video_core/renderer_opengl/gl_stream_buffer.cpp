@@ -6,6 +6,9 @@
 #include "common/assert.h"
 #include "common/microprofile.h"
 #include "video_core/renderer_opengl/gl_driver.h"
+#if defined(__EMSCRIPTEN__)
+#include "video_core/renderer_opengl/gl_state.h"
+#endif
 #include "video_core/renderer_opengl/gl_stream_buffer.h"
 
 MICROPROFILE_DEFINE(OpenGL_StreamBuffer, "OpenGL", "Stream Buffer Orphaning",
@@ -18,6 +21,17 @@ static GLenum FixupTarget(GLenum target) {
     // Use GL_COPY_WRITE_BUFFER instead of GL_ARRAY_BUFFER so LUT texture buffer uploads
     // never clobber the GL_ARRAY_BUFFER binding tracked by OpenGLState for vertex arrays.
     return target == GL_TEXTURE_BUFFER ? GL_COPY_WRITE_BUFFER : target;
+}
+
+static void BindStreamBufferIfNeeded(GLenum target, GLuint handle) {
+    const auto& cur = OpenGLState::GetCurState();
+    if (target == GL_ARRAY_BUFFER && cur.draw.vertex_buffer == handle) {
+        return;
+    }
+    if (target == GL_UNIFORM_BUFFER && cur.draw.uniform_buffer == handle) {
+        return;
+    }
+    glBindBuffer(target, handle);
 }
 #endif
 
@@ -74,7 +88,7 @@ GLsizeiptr OGLStreamBuffer::GetSize() const {
 std::tuple<u8*, GLintptr, bool> OGLStreamBuffer::Map(GLsizeiptr size, GLintptr alignment) {
 #if defined(__EMSCRIPTEN__)
     if (size > buffer_size) {
-        glBindBuffer(gl_target, gl_buffer.handle);
+        BindStreamBufferIfNeeded(gl_target, gl_buffer.handle);
         glBufferData(gl_target, size, nullptr, GL_STREAM_DRAW);
         buffer_size = size;
         shadow.assign(static_cast<std::size_t>(size), 0);
@@ -90,7 +104,7 @@ std::tuple<u8*, GLintptr, bool> OGLStreamBuffer::Map(GLsizeiptr size, GLintptr a
     bool invalidate = false;
     if (buffer_pos + size > buffer_size) {
         // Orphan the WebGL2 buffer on wrap-around to avoid GPU sync stalls on in-flight draws.
-        glBindBuffer(gl_target, gl_buffer.handle);
+        BindStreamBufferIfNeeded(gl_target, gl_buffer.handle);
         glBufferData(gl_target, buffer_size, nullptr, GL_STREAM_DRAW);
         buffer_pos = 0;
         invalidate = true;
@@ -134,7 +148,7 @@ void OGLStreamBuffer::Unmap(GLsizeiptr size) {
     ASSERT(size <= mapped_size);
 #if defined(__EMSCRIPTEN__)
     if (size > 0) {
-        glBindBuffer(gl_target, gl_buffer.handle);
+        BindStreamBufferIfNeeded(gl_target, gl_buffer.handle);
         glBufferSubData(gl_target, buffer_pos, size, shadow.data() + buffer_pos);
     }
     buffer_pos += size;

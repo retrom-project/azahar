@@ -13,6 +13,7 @@
 #include "common/logging/log.h"
 #include "common/math_util.h"
 #include "common/microprofile.h"
+#include "common/scope_exit.h"
 #include "core/loader/loader.h"
 #include "video_core/pica/pica_core.h"
 #include "video_core/renderer_opengl/gl_rasterizer.h"
@@ -37,7 +38,13 @@ using namespace Pica::Shader::Generator;
 
 constexpr std::size_t VERTEX_BUFFER_SIZE = 16_MiB;
 constexpr std::size_t INDEX_BUFFER_SIZE = 2_MiB;
+#if defined(__EMSCRIPTEN__)
+// Keep WebGL2 UBO within D3D11's 64 KiB constant buffer limit so Windows Chrome ANGLE D3D11
+// stays on the fast BUFFER_USAGE_UNIFORM path instead of thrashing range-storage copies on 8 MiB.
+constexpr std::size_t UNIFORM_BUFFER_SIZE = 64_KiB;
+#else
 constexpr std::size_t UNIFORM_BUFFER_SIZE = 8_MiB;
+#endif
 constexpr std::size_t TEXTURE_BUFFER_SIZE = 2_MiB;
 
 GLenum MakePrimitiveMode(Pica::PipelineRegs::TriangleTopology topology) {
@@ -276,6 +283,9 @@ RasterizerOpenGL::RasterizerOpenGL(Memory::MemorySystem& memory, Pica::PicaCore&
 RasterizerOpenGL::~RasterizerOpenGL() = default;
 
 void RasterizerOpenGL::TickFrame() {
+#if defined(__EMSCRIPTEN__)
+    FlushPendingBatch();
+#endif
     res_cache.TickFrame();
 }
 
@@ -296,6 +306,9 @@ void RasterizerOpenGL::LoadDefaultDiskResources(
 }
 
 void RasterizerOpenGL::SwitchDiskResources(u64 title_id) {
+#if defined(__EMSCRIPTEN__)
+    FlushPendingBatch();
+#endif
     // NOTE: curr_shader_manager can be null if emulation restarted without calling
     // LoadDefaultDiskResources
 
@@ -600,6 +613,7 @@ bool RasterizerOpenGL::SetupGeometryShader() {
 
 bool RasterizerOpenGL::AccelerateDrawBatch(bool is_indexed) {
 #if defined(__EMSCRIPTEN__)
+    FlushPendingBatch();
     if (disable_webgl_hw_vs) {
         return false;
     }
@@ -710,6 +724,14 @@ bool RasterizerOpenGL::AccelerateDrawBatchInternal(bool is_indexed) {
     return true;
 }
 
+#if defined(__EMSCRIPTEN__)
+void RasterizerOpenGL::FlushPendingBatch() {
+    if (!vertex_batch.empty() && !drawing_batch) {
+        DrawTriangles();
+    }
+}
+#endif
+
 void RasterizerOpenGL::DrawTriangles() {
     if (vertex_batch.empty())
         return;
@@ -718,6 +740,10 @@ void RasterizerOpenGL::DrawTriangles() {
 
 bool RasterizerOpenGL::Draw(bool accelerate, bool is_indexed) {
     MICROPROFILE_SCOPE(OpenGL_Drawing);
+#if defined(__EMSCRIPTEN__)
+    drawing_batch = true;
+    SCOPE_EXIT({ drawing_batch = false; });
+#endif
     SyncDrawState();
 
     const bool shadow_rendering = regs.framebuffer.IsShadowRendering();
@@ -972,41 +998,68 @@ void RasterizerOpenGL::UnbindSpecial() {
 }
 
 void RasterizerOpenGL::FlushAll() {
+#if defined(__EMSCRIPTEN__)
+    FlushPendingBatch();
+#endif
     res_cache.FlushAll();
 }
 
 void RasterizerOpenGL::FlushRegion(PAddr addr, u32 size) {
+#if defined(__EMSCRIPTEN__)
+    FlushPendingBatch();
+#endif
     res_cache.FlushRegion(addr, size);
 }
 
 void RasterizerOpenGL::InvalidateRegion(PAddr addr, u32 size) {
+#if defined(__EMSCRIPTEN__)
+    FlushPendingBatch();
+#endif
     res_cache.InvalidateRegion(addr, size);
 }
 
 void RasterizerOpenGL::FlushAndInvalidateRegion(PAddr addr, u32 size) {
+#if defined(__EMSCRIPTEN__)
+    FlushPendingBatch();
+#endif
     res_cache.FlushRegion(addr, size);
     res_cache.InvalidateRegion(addr, size);
 }
 
 void RasterizerOpenGL::ClearAll(bool flush) {
+#if defined(__EMSCRIPTEN__)
+    FlushPendingBatch();
+#endif
     res_cache.ClearAll(flush);
 }
 
 bool RasterizerOpenGL::AccelerateDisplayTransfer(const Pica::DisplayTransferConfig& config) {
+#if defined(__EMSCRIPTEN__)
+    FlushPendingBatch();
+#endif
     return res_cache.AccelerateDisplayTransfer(config);
 }
 
 bool RasterizerOpenGL::AccelerateTextureCopy(const Pica::DisplayTransferConfig& config) {
+#if defined(__EMSCRIPTEN__)
+    FlushPendingBatch();
+#endif
     return res_cache.AccelerateTextureCopy(config);
 }
 
 bool RasterizerOpenGL::AccelerateFill(const Pica::MemoryFillConfig& config) {
+#if defined(__EMSCRIPTEN__)
+    FlushPendingBatch();
+#endif
     return res_cache.AccelerateFill(config);
 }
 
 bool RasterizerOpenGL::AccelerateDisplay(const Pica::FramebufferConfig& config,
                                          PAddr framebuffer_addr, u32 pixel_stride,
                                          ScreenInfo& screen_info) {
+#if defined(__EMSCRIPTEN__)
+    FlushPendingBatch();
+#endif
     if (framebuffer_addr == 0) {
         return false;
     }
