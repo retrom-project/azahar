@@ -652,7 +652,9 @@ bool RasterizerOpenGL::AccelerateDrawBatchInternal(bool is_indexed) {
     SetupVertexArray(buffer_ptr, buffer_offset, vs_input_index_min, vs_input_index_max);
     vertex_buffer.Unmap(vs_input_size);
 
-    curr_shader_manager->ApplyTo(state, accurate_mul);
+    if (!curr_shader_manager->ApplyTo(state, accurate_mul)) {
+        return false;
+    }
     state.Apply();
 
     if (is_indexed) {
@@ -800,7 +802,10 @@ bool RasterizerOpenGL::Draw(bool accelerate, bool is_indexed) {
         state.draw.vertex_buffer = vertex_buffer.GetHandle();
         curr_shader_manager->UseTrivialVertexShader();
         curr_shader_manager->UseTrivialGeometryShader();
-        curr_shader_manager->ApplyTo(state, accurate_mul);
+        if (!curr_shader_manager->ApplyTo(state, accurate_mul)) {
+            vertex_batch.clear();
+            return false;
+        }
         state.Apply();
 
         std::size_t max_vertices = 3 * (VERTEX_BUFFER_SIZE / (3 * sizeof(HardwareVertex)));
