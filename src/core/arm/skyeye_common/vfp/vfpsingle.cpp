@@ -52,6 +52,8 @@
  */
 
 #include <algorithm>
+#include <bit>
+#include <cmath>
 #include "common/common_funcs.h"
 #include "common/common_types.h"
 #include "common/logging/log.h"
@@ -1197,8 +1199,222 @@ static struct op fops[] = {
 #define FREG_BANK(x) ((x) & 0x18)
 #define FREG_IDX(x) ((x) & 7)
 
+static inline bool IsNormalOrZeroF32(u32 bits) noexcept {
+    const u32 abs_bits = bits & 0x7FFFFFFFu;
+    return abs_bits == 0u || (abs_bits >= 0x00800000u && abs_bits < 0x7F800000u);
+}
+
+static inline bool IsNotNaNF32(u32 bits) noexcept {
+    return (bits & 0x7FFFFFFFu) <= 0x7F800000u;
+}
+
 u32 vfp_single_cpdo(ARMul_State* state, u32 inst, u32 fpscr) {
-    u32 op = inst & FOP_MASK;
+    constexpr u32 FAST_DISALLOWED_MASK = FPSCR_RMODE_MASK | FPSCR_IDE | FPSCR_IXE | FPSCR_UFE |
+                                         FPSCR_OFE | FPSCR_DZE | FPSCR_IOE;
+    const u32 op = inst & FOP_MASK;
+
+    if ((fpscr & FAST_DISALLOWED_MASK) == 0u) [[likely]] {
+        if (op != FOP_EXT) [[likely]] {
+            const unsigned int sd = vfp_get_sd(inst);
+            if ((fpscr & FPSCR_LENGTH_MASK) == 0u || FREG_BANK(sd) == 0u) [[likely]] {
+                const unsigned int sn = vfp_get_sn(inst);
+                const unsigned int sm = vfp_get_sm(inst);
+                const u32 bn = state->ExtReg[sn];
+                const u32 bm = state->ExtReg[sm];
+                if (IsNormalOrZeroF32(bn) && IsNormalOrZeroF32(bm)) [[likely]] {
+                    const float fn = std::bit_cast<float>(bn);
+                    const float fm = std::bit_cast<float>(bm);
+                    float res{};
+                    bool ok = true;
+                    switch (FOP_TO_IDX(op)) {
+                    case 0: { // fmac: sd = sd + sn * sm
+                        const u32 bd = state->ExtReg[sd];
+                        if (!IsNormalOrZeroF32(bd)) {
+                            ok = false;
+                            break;
+                        }
+                        res = std::bit_cast<float>(bd) + (fn * fm);
+                        break;
+                    }
+                    case 1: { // fmsc: sd = -sd + sn * sm
+                        const u32 bd = state->ExtReg[sd];
+                        if (!IsNormalOrZeroF32(bd)) {
+                            ok = false;
+                            break;
+                        }
+                        res = (-std::bit_cast<float>(bd)) + (fn * fm);
+                        break;
+                    }
+                    case 2: // fmul
+                        res = fn * fm;
+                        break;
+                    case 3: // fadd
+                        res = fn + fm;
+                        break;
+                    case 4: { // fnmac: sd = sd - sn * sm
+                        const u32 bd = state->ExtReg[sd];
+                        if (!IsNormalOrZeroF32(bd)) {
+                            ok = false;
+                            break;
+                        }
+                        res = std::bit_cast<float>(bd) - (fn * fm);
+                        break;
+                    }
+                    case 5: { // fnmsc: sd = -sd - sn * sm
+                        const u32 bd = state->ExtReg[sd];
+                        if (!IsNormalOrZeroF32(bd)) {
+                            ok = false;
+                            break;
+                        }
+                        res = (-std::bit_cast<float>(bd)) - (fn * fm);
+                        break;
+                    }
+                    case 6: // fnmul
+                        res = -(fn * fm);
+                        break;
+                    case 7: // fsub
+                        res = fn - fm;
+                        break;
+                    case 8: // fdiv
+                        if ((bm & 0x7FFFFFFFu) == 0u) {
+                            ok = false;
+                            break;
+                        }
+                        res = fn / fm;
+                        break;
+                    default:
+                        ok = false;
+                        break;
+                    }
+                    if (ok) {
+                        const u32 br = std::bit_cast<u32>(res);
+                        if (IsNormalOrZeroF32(br)) [[likely]] {
+                            state->ExtReg[sd] = br;
+                            return 0;
+                        }
+                    }
+                }
+            }
+        } else {
+            const u32 ext_idx = FEXT_TO_IDX(inst);
+            const unsigned int sm = vfp_get_sm(inst);
+            const u32 bm = state->ExtReg[sm];
+            switch (ext_idx) {
+            case 0x00: { // fcpy
+                const unsigned int sd = vfp_get_sd(inst);
+                if ((fpscr & FPSCR_LENGTH_MASK) == 0u || FREG_BANK(sd) == 0u) {
+                    state->ExtReg[sd] = bm;
+                    return 0;
+                }
+                break;
+            }
+            case 0x01: { // fabs
+                const unsigned int sd = vfp_get_sd(inst);
+                if ((fpscr & FPSCR_LENGTH_MASK) == 0u || FREG_BANK(sd) == 0u) {
+                    state->ExtReg[sd] = bm & 0x7FFFFFFFu;
+                    return 0;
+                }
+                break;
+            }
+            case 0x02: { // fneg
+                const unsigned int sd = vfp_get_sd(inst);
+                if ((fpscr & FPSCR_LENGTH_MASK) == 0u || FREG_BANK(sd) == 0u) {
+                    state->ExtReg[sd] = bm ^ 0x80000000u;
+                    return 0;
+                }
+                break;
+            }
+            case 0x03: { // fsqrt
+                const unsigned int sd = vfp_get_sd(inst);
+                if (((fpscr & FPSCR_LENGTH_MASK) == 0u || FREG_BANK(sd) == 0u) &&
+                    IsNormalOrZeroF32(bm) && (bm & 0x80000000u) == 0u) {
+                    const float res = std::sqrt(std::bit_cast<float>(bm));
+                    const u32 br = std::bit_cast<u32>(res);
+                    if (IsNormalOrZeroF32(br)) [[likely]] {
+                        state->ExtReg[sd] = br;
+                        return 0;
+                    }
+                }
+                break;
+            }
+            case 0x08: // fcmp
+            case 0x09: { // fcmpe
+                const unsigned int sd = vfp_get_sd(inst);
+                const u32 bd = state->ExtReg[sd];
+                if (IsNotNaNF32(bd) && IsNotNaNF32(bm)) [[likely]] {
+                    const float fd = std::bit_cast<float>(bd);
+                    const float fm = std::bit_cast<float>(bm);
+                    if (fd == fm) {
+                        return FPSCR_ZFLAG | FPSCR_CFLAG;
+                    }
+                    return (fd < fm) ? FPSCR_NFLAG : FPSCR_CFLAG;
+                }
+                break;
+            }
+            case 0x0A: // fcmpz
+            case 0x0B: { // fcmpez
+                const unsigned int sd = vfp_get_sd(inst);
+                const u32 bd = state->ExtReg[sd];
+                if (IsNotNaNF32(bd)) [[likely]] {
+                    const float fd = std::bit_cast<float>(bd);
+                    if (fd == 0.0f) {
+                        return FPSCR_ZFLAG | FPSCR_CFLAG;
+                    }
+                    return (fd < 0.0f) ? FPSCR_NFLAG : FPSCR_CFLAG;
+                }
+                break;
+            }
+            case 0x0F: { // fcvtd (sM -> dD)
+                if (IsNormalOrZeroF32(bm)) [[likely]] {
+                    const unsigned int dd = vfp_get_dd(inst);
+                    const double res = static_cast<double>(std::bit_cast<float>(bm));
+                    const u64 br = std::bit_cast<u64>(res);
+                    state->ExtReg[dd * 2] = static_cast<u32>(br);
+                    state->ExtReg[dd * 2 + 1] = static_cast<u32>(br >> 32);
+                    return 0;
+                }
+                break;
+            }
+            case 0x10: { // fuito
+                const unsigned int sd = vfp_get_sd(inst);
+                const float res = static_cast<float>(bm);
+                state->ExtReg[sd] = std::bit_cast<u32>(res);
+                return 0;
+            }
+            case 0x11: { // fsito
+                const unsigned int sd = vfp_get_sd(inst);
+                const float res = static_cast<float>(static_cast<s32>(bm));
+                state->ExtReg[sd] = std::bit_cast<u32>(res);
+                return 0;
+            }
+            case 0x19: { // ftouiz (round toward zero)
+                if (IsNormalOrZeroF32(bm)) [[likely]] {
+                    const float fm = std::bit_cast<float>(bm);
+                    if (fm >= 0.0f && fm < 4294967296.0f) {
+                        const unsigned int sd = vfp_get_sd(inst);
+                        state->ExtReg[sd] = static_cast<u32>(fm);
+                        return 0;
+                    }
+                }
+                break;
+            }
+            case 0x1B: { // ftosiz (round toward zero)
+                if (IsNormalOrZeroF32(bm)) [[likely]] {
+                    const float fm = std::bit_cast<float>(bm);
+                    if (fm >= -2147483648.0f && fm < 2147483648.0f) {
+                        const unsigned int sd = vfp_get_sd(inst);
+                        state->ExtReg[sd] = static_cast<u32>(static_cast<s32>(fm));
+                        return 0;
+                    }
+                }
+                break;
+            }
+            default:
+                break;
+            }
+        }
+    }
+
     u32 exceptions = 0;
     unsigned int dest;
     unsigned int sn = vfp_get_sn(inst);

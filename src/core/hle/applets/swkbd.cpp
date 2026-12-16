@@ -72,7 +72,13 @@ Result SoftwareKeyboard::ReceiveParameterImpl(Service::APT::MessageParameter con
             // Let the frontend display error and get input again
             // The input will be sent for validation again on next Update().
             frontend_applet->ShowError(Common::UTF16BufferToUTF8(config.callback_msg));
+#ifdef __EMSCRIPTEN__
+            // Defer Asyncify keyboard prompt out of SVC/InterpreterMainLoop to the HLE applet
+            // Core::Timing update event.
+            pending_frontend_execute = true;
+#else
             frontend_applet->Execute(ToFrontendConfig(config));
+#endif
             return ResultSuccess;
 
         default:
@@ -102,12 +108,22 @@ Result SoftwareKeyboard::Start(Service::APT::MessageParameter const& parameter) 
     frontend_applet = system.GetSoftwareKeyboard();
     ASSERT(frontend_applet);
 
+#ifdef __EMSCRIPTEN__
+    pending_frontend_execute = true;
+#else
     frontend_applet->Execute(ToFrontendConfig(config));
+#endif
 
     return ResultSuccess;
 }
 
 void SoftwareKeyboard::Update() {
+#ifdef __EMSCRIPTEN__
+    if (pending_frontend_execute) {
+        pending_frontend_execute = false;
+        frontend_applet->Execute(ToFrontendConfig(config));
+    }
+#endif
     if (!frontend_applet->DataReady())
         return;
 
@@ -182,6 +198,7 @@ Frontend::KeyboardConfig SoftwareKeyboard::ToFrontendConfig(
         static_cast<ButtonConfig>(static_cast<u32>(config.num_buttons_m1));
     frontend_config.accept_mode = static_cast<AcceptedInput>(static_cast<u32>(config.valid_input));
     frontend_config.multiline_mode = config.multiline;
+    frontend_config.password_mode = config.password_mode != SoftwareKeyboardPasswordMode::None;
     frontend_config.max_text_length = config.max_text_length;
     frontend_config.max_digits = config.max_digits;
     frontend_config.hint_text = Common::UTF16BufferToUTF8(config.hint_text);

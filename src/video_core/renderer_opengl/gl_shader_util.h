@@ -27,4 +27,8 @@ GLuint LoadShader(std::string_view source, GLenum type, const std::string& debug
 GLuint LoadProgram(bool separable_program, std::span<const GLuint> shaders,
                    const std::string& debug_name);
 
+#if defined(__EMSCRIPTEN__)
+bool IsWebGLContextLost();
+#endif
+
 } // namespace OpenGL

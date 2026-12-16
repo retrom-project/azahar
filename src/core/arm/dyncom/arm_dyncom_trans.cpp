@@ -6,14 +6,24 @@
 #include "core/arm/skyeye_common/armsupp.h"
 #include "core/arm/skyeye_common/vfp/vfp.h"
 
-char trans_cache_buf[TRANS_CACHE_SIZE];
-size_t trans_cache_buf_top = 0;
+static char* active_trans_cache_buf = nullptr;
+static std::size_t* active_trans_cache_top = nullptr;
+static std::size_t active_trans_cache_capacity = 0;
+
+void SetActiveTransCache(char* buf, std::size_t* top, std::size_t capacity) {
+    active_trans_cache_buf = buf;
+    active_trans_cache_top = top;
+    active_trans_cache_capacity = capacity;
+}
 
 static void* AllocBuffer(std::size_t size) {
-    std::size_t start = trans_cache_buf_top;
-    trans_cache_buf_top += size;
-    ASSERT_MSG(trans_cache_buf_top <= TRANS_CACHE_SIZE, "Translation cache is full!");
-    return static_cast<void*>(&trans_cache_buf[start]);
+    ASSERT_MSG(active_trans_cache_buf != nullptr && active_trans_cache_top != nullptr,
+               "Active translation cache not set!");
+    std::size_t start = *active_trans_cache_top;
+    *active_trans_cache_top += size;
+    ASSERT_MSG(*active_trans_cache_top <= active_trans_cache_capacity,
+               "Translation cache is full!");
+    return static_cast<void*>(&active_trans_cache_buf[start]);
 }
 
 #define glue(x, y) x##y
@@ -23,6 +33,25 @@ shtop_fp_t GetShifterOp(unsigned int inst);
 get_addr_fp_t GetAddressingOp(unsigned int inst);
 get_addr_fp_t GetAddressingOpLoadStoreT(unsigned int inst);
 
+template <typename T>
+static inline void InitShifterOperand(T* inst_cream, unsigned int inst) {
+    if (BIT(inst, 25)) {
+        const unsigned int immed_8 = BITS(inst, 0, 7);
+        const unsigned int rotate_imm = BITS(inst, 8, 11);
+        const unsigned int rot = rotate_imm * 2;
+        const unsigned int val =
+            rot == 0 ? immed_8 : ((immed_8 << (32 - rot)) | (immed_8 >> rot));
+        // Encode carry mode in I: 1 = preserve CFlag (rot == 0), 2 = bit 31 of rotated imm.
+        inst_cream->I = rotate_imm == 0 ? 1u : 2u;
+        inst_cream->shifter_operand = val;
+        inst_cream->shtop_func = nullptr;
+    } else {
+        inst_cream->I = 0;
+        inst_cream->shifter_operand = BITS(inst, 0, 11);
+        inst_cream->shtop_func = GetShifterOp(inst);
+    }
+}
+
 static ARM_INST_PTR INTERPRETER_TRANSLATE(adc)(unsigned int inst, int index) {
     arm_inst* inst_base = (arm_inst*)AllocBuffer(sizeof(arm_inst) + sizeof(adc_inst));
     adc_inst* inst_cream = (adc_inst*)inst_base->component;
@@ -31,12 +60,10 @@ static ARM_INST_PTR INTERPRETER_TRANSLATE(adc)(unsigned int inst, int index) {
     inst_base->idx = index;
     inst_base->br = TransExtData::NON_BRANCH;
 
-    inst_cream->I = BIT(inst, 25);
     inst_cream->S = BIT(inst, 20);
     inst_cream->Rn = BITS(inst, 16, 19);
     inst_cream->Rd = BITS(inst, 12, 15);
-    inst_cream->shifter_operand = BITS(inst, 0, 11);
-    inst_cream->shtop_func = GetShifterOp(inst);
+    InitShifterOperand(inst_cream, inst);
 
     if (inst_cream->Rd == 15)
         inst_base->br = TransExtData::INDIRECT_BRANCH;
@@ -51,12 +78,10 @@ static ARM_INST_PTR INTERPRETER_TRANSLATE(add)(unsigned int inst, int index) {
     inst_base->idx = index;
     inst_base->br = TransExtData::NON_BRANCH;
 
-    inst_cream->I = BIT(inst, 25);
     inst_cream->S = BIT(inst, 20);
     inst_cream->Rn = BITS(inst, 16, 19);
     inst_cream->Rd = BITS(inst, 12, 15);
-    inst_cream->shifter_operand = BITS(inst, 0, 11);
-    inst_cream->shtop_func = GetShifterOp(inst);
+    InitShifterOperand(inst_cream, inst);
 
     if (inst_cream->Rd == 15)
         inst_base->br = TransExtData::INDIRECT_BRANCH;
@@ -71,12 +96,10 @@ static ARM_INST_PTR INTERPRETER_TRANSLATE (and)(unsigned int inst, int index) {
     inst_base->idx = index;
     inst_base->br = TransExtData::NON_BRANCH;
 
-    inst_cream->I = BIT(inst, 25);
     inst_cream->S = BIT(inst, 20);
     inst_cream->Rn = BITS(inst, 16, 19);
     inst_cream->Rd = BITS(inst, 12, 15);
-    inst_cream->shifter_operand = BITS(inst, 0, 11);
-    inst_cream->shtop_func = GetShifterOp(inst);
+    InitShifterOperand(inst_cream, inst);
 
     if (inst_cream->Rd == 15)
         inst_base->br = TransExtData::INDIRECT_BRANCH;
@@ -110,12 +133,10 @@ static ARM_INST_PTR INTERPRETER_TRANSLATE(bic)(unsigned int inst, int index) {
     inst_base->idx = index;
     inst_base->br = TransExtData::NON_BRANCH;
 
-    inst_cream->I = BIT(inst, 25);
     inst_cream->S = BIT(inst, 20);
     inst_cream->Rn = BITS(inst, 16, 19);
     inst_cream->Rd = BITS(inst, 12, 15);
-    inst_cream->shifter_operand = BITS(inst, 0, 11);
-    inst_cream->shtop_func = GetShifterOp(inst);
+    InitShifterOperand(inst_cream, inst);
 
     if (inst_cream->Rd == 15)
         inst_base->br = TransExtData::INDIRECT_BRANCH;
@@ -216,10 +237,8 @@ static ARM_INST_PTR INTERPRETER_TRANSLATE(cmn)(unsigned int inst, int index) {
     inst_base->idx = index;
     inst_base->br = TransExtData::NON_BRANCH;
 
-    inst_cream->I = BIT(inst, 25);
     inst_cream->Rn = BITS(inst, 16, 19);
-    inst_cream->shifter_operand = BITS(inst, 0, 11);
-    inst_cream->shtop_func = GetShifterOp(inst);
+    InitShifterOperand(inst_cream, inst);
 
     return inst_base;
 }
@@ -231,10 +250,8 @@ static ARM_INST_PTR INTERPRETER_TRANSLATE(cmp)(unsigned int inst, int index) {
     inst_base->idx = index;
     inst_base->br = TransExtData::NON_BRANCH;
 
-    inst_cream->I = BIT(inst, 25);
     inst_cream->Rn = BITS(inst, 16, 19);
-    inst_cream->shifter_operand = BITS(inst, 0, 11);
-    inst_cream->shtop_func = GetShifterOp(inst);
+    InitShifterOperand(inst_cream, inst);
 
     return inst_base;
 }
@@ -264,11 +281,9 @@ static ARM_INST_PTR INTERPRETER_TRANSLATE(cpy)(unsigned int inst, int index) {
     inst_base->idx = index;
     inst_base->br = TransExtData::NON_BRANCH;
 
-    inst_cream->I = BIT(inst, 25);
     inst_cream->S = BIT(inst, 20);
     inst_cream->Rd = BITS(inst, 12, 15);
-    inst_cream->shifter_operand = BITS(inst, 0, 11);
-    inst_cream->shtop_func = GetShifterOp(inst);
+    InitShifterOperand(inst_cream, inst);
 
     if (inst_cream->Rd == 15) {
         inst_base->br = TransExtData::INDIRECT_BRANCH;
@@ -283,12 +298,10 @@ static ARM_INST_PTR INTERPRETER_TRANSLATE(eor)(unsigned int inst, int index) {
     inst_base->idx = index;
     inst_base->br = TransExtData::NON_BRANCH;
 
-    inst_cream->I = BIT(inst, 25);
     inst_cream->S = BIT(inst, 20);
     inst_cream->Rn = BITS(inst, 16, 19);
     inst_cream->Rd = BITS(inst, 12, 15);
-    inst_cream->shifter_operand = BITS(inst, 0, 11);
-    inst_cream->shtop_func = GetShifterOp(inst);
+    InitShifterOperand(inst_cream, inst);
 
     if (inst_cream->Rd == 15)
         inst_base->br = TransExtData::INDIRECT_BRANCH;
@@ -571,11 +584,9 @@ static ARM_INST_PTR INTERPRETER_TRANSLATE(mov)(unsigned int inst, int index) {
     inst_base->idx = index;
     inst_base->br = TransExtData::NON_BRANCH;
 
-    inst_cream->I = BIT(inst, 25);
     inst_cream->S = BIT(inst, 20);
     inst_cream->Rd = BITS(inst, 12, 15);
-    inst_cream->shifter_operand = BITS(inst, 0, 11);
-    inst_cream->shtop_func = GetShifterOp(inst);
+    InitShifterOperand(inst_cream, inst);
 
     if (inst_cream->Rd == 15) {
         inst_base->br = TransExtData::INDIRECT_BRANCH;
@@ -653,11 +664,9 @@ static ARM_INST_PTR INTERPRETER_TRANSLATE(mvn)(unsigned int inst, int index) {
     inst_base->idx = index;
     inst_base->br = TransExtData::NON_BRANCH;
 
-    inst_cream->I = BIT(inst, 25);
     inst_cream->S = BIT(inst, 20);
     inst_cream->Rd = BITS(inst, 12, 15);
-    inst_cream->shifter_operand = BITS(inst, 0, 11);
-    inst_cream->shtop_func = GetShifterOp(inst);
+    InitShifterOperand(inst_cream, inst);
 
     if (inst_cream->Rd == 15) {
         inst_base->br = TransExtData::INDIRECT_BRANCH;
@@ -672,12 +681,10 @@ static ARM_INST_PTR INTERPRETER_TRANSLATE(orr)(unsigned int inst, int index) {
     inst_base->idx = index;
     inst_base->br = TransExtData::NON_BRANCH;
 
-    inst_cream->I = BIT(inst, 25);
     inst_cream->S = BIT(inst, 20);
     inst_cream->Rd = BITS(inst, 12, 15);
     inst_cream->Rn = BITS(inst, 16, 19);
-    inst_cream->shifter_operand = BITS(inst, 0, 11);
-    inst_cream->shtop_func = GetShifterOp(inst);
+    InitShifterOperand(inst_cream, inst);
 
     if (inst_cream->Rd == 15)
         inst_base->br = TransExtData::INDIRECT_BRANCH;
@@ -827,12 +834,10 @@ static ARM_INST_PTR INTERPRETER_TRANSLATE(rsb)(unsigned int inst, int index) {
     inst_base->idx = index;
     inst_base->br = TransExtData::NON_BRANCH;
 
-    inst_cream->I = BIT(inst, 25);
     inst_cream->S = BIT(inst, 20);
     inst_cream->Rn = BITS(inst, 16, 19);
     inst_cream->Rd = BITS(inst, 12, 15);
-    inst_cream->shifter_operand = BITS(inst, 0, 11);
-    inst_cream->shtop_func = GetShifterOp(inst);
+    InitShifterOperand(inst_cream, inst);
 
     if (inst_cream->Rd == 15)
         inst_base->br = TransExtData::INDIRECT_BRANCH;
@@ -847,12 +852,10 @@ static ARM_INST_PTR INTERPRETER_TRANSLATE(rsc)(unsigned int inst, int index) {
     inst_base->idx = index;
     inst_base->br = TransExtData::NON_BRANCH;
 
-    inst_cream->I = BIT(inst, 25);
     inst_cream->S = BIT(inst, 20);
     inst_cream->Rn = BITS(inst, 16, 19);
     inst_cream->Rd = BITS(inst, 12, 15);
-    inst_cream->shifter_operand = BITS(inst, 0, 11);
-    inst_cream->shtop_func = GetShifterOp(inst);
+    InitShifterOperand(inst_cream, inst);
 
     if (inst_cream->Rd == 15)
         inst_base->br = TransExtData::INDIRECT_BRANCH;
@@ -899,12 +902,10 @@ static ARM_INST_PTR INTERPRETER_TRANSLATE(sbc)(unsigned int inst, int index) {
     inst_base->idx = index;
     inst_base->br = TransExtData::NON_BRANCH;
 
-    inst_cream->I = BIT(inst, 25);
     inst_cream->S = BIT(inst, 20);
     inst_cream->Rn = BITS(inst, 16, 19);
     inst_cream->Rd = BITS(inst, 12, 15);
-    inst_cream->shifter_operand = BITS(inst, 0, 11);
-    inst_cream->shtop_func = GetShifterOp(inst);
+    InitShifterOperand(inst_cream, inst);
 
     if (inst_cream->Rd == 15)
         inst_base->br = TransExtData::INDIRECT_BRANCH;
@@ -1395,12 +1396,10 @@ static ARM_INST_PTR INTERPRETER_TRANSLATE(sub)(unsigned int inst, int index) {
     inst_base->idx = index;
     inst_base->br = TransExtData::NON_BRANCH;
 
-    inst_cream->I = BIT(inst, 25);
     inst_cream->S = BIT(inst, 20);
     inst_cream->Rn = BITS(inst, 16, 19);
     inst_cream->Rd = BITS(inst, 12, 15);
-    inst_cream->shifter_operand = BITS(inst, 0, 11);
-    inst_cream->shtop_func = GetShifterOp(inst);
+    InitShifterOperand(inst_cream, inst);
 
     if (inst_cream->Rd == 15)
         inst_base->br = TransExtData::INDIRECT_BRANCH;
@@ -1505,10 +1504,8 @@ static ARM_INST_PTR INTERPRETER_TRANSLATE(teq)(unsigned int inst, int index) {
     inst_base->idx = index;
     inst_base->br = TransExtData::NON_BRANCH;
 
-    inst_cream->I = BIT(inst, 25);
     inst_cream->Rn = BITS(inst, 16, 19);
-    inst_cream->shifter_operand = BITS(inst, 0, 11);
-    inst_cream->shtop_func = GetShifterOp(inst);
+    InitShifterOperand(inst_cream, inst);
 
     return inst_base;
 }
@@ -1520,12 +1517,10 @@ static ARM_INST_PTR INTERPRETER_TRANSLATE(tst)(unsigned int inst, int index) {
     inst_base->idx = index;
     inst_base->br = TransExtData::NON_BRANCH;
 
-    inst_cream->I = BIT(inst, 25);
     inst_cream->S = BIT(inst, 20);
     inst_cream->Rn = BITS(inst, 16, 19);
     inst_cream->Rd = BITS(inst, 12, 15);
-    inst_cream->shifter_operand = BITS(inst, 0, 11);
-    inst_cream->shtop_func = GetShifterOp(inst);
+    InitShifterOperand(inst_cream, inst);
 
     return inst_base;
 }

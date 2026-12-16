@@ -5,13 +5,36 @@
 #include <array>
 #include <string>
 #include <vector>
+#if defined(__EMSCRIPTEN__)
+#include <emscripten/html5.h>
+#endif
 #include <glad/glad.h>
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "video_core/renderer_opengl/gl_shader_util.h"
+#include "video_core/renderer_opengl/gl_state.h"
 #include "video_core/renderer_opengl/gl_vars.h"
 
 namespace OpenGL {
+
+#if defined(__EMSCRIPTEN__)
+namespace {
+bool logged_webgl_context_lost = false;
+
+void LogWebGLContextLostOnce(std::string_view context) {
+    if (!logged_webgl_context_lost) {
+        logged_webgl_context_lost = true;
+        LOG_ERROR(Render_OpenGL, "WebGL context lost during {}; suppressing further shader errors",
+                  context);
+    }
+}
+} // namespace
+
+bool IsWebGLContextLost() {
+    const EMSCRIPTEN_WEBGL_CONTEXT_HANDLE ctx = emscripten_webgl_get_current_context();
+    return ctx == 0 || emscripten_is_webgl_context_lost(ctx);
+}
+#endif
 
 GLuint LoadShader(std::string_view source, GLenum type, const std::string& debug_name) {
     std::string preamble;
@@ -53,6 +76,10 @@ GLuint LoadShader(std::string_view source, GLenum type, const std::string& debug
     if (type == GL_GEOMETRY_SHADER) {
         return 0;
     }
+    if (IsWebGLContextLost()) {
+        LogWebGLContextLostOnce("shader compilation");
+        return 0;
+    }
 #endif
 
     std::array<const GLchar*, 2> src_arr{preamble.data(), source.data()};
@@ -60,6 +87,12 @@ GLuint LoadShader(std::string_view source, GLenum type, const std::string& debug
                                  static_cast<GLint>(source.size())};
     GLuint shader_id = glCreateShader(type);
     if (shader_id == 0) {
+#if defined(__EMSCRIPTEN__)
+        if (IsWebGLContextLost()) {
+            LogWebGLContextLostOnce("glCreateShader");
+            return 0;
+        }
+#endif
         GLenum err = glGetError();
         LOG_ERROR(Render_OpenGL, "glCreateShader failed for {} shader {} (err {})", debug_type,
                   debug_name, err);
@@ -71,9 +104,20 @@ GLuint LoadShader(std::string_view source, GLenum type, const std::string& debug
     glCompileShader(shader_id);
 
     GLint result = GL_FALSE;
-    GLint info_log_length;
+    GLint info_log_length = 0;
     glGetShaderiv(shader_id, GL_COMPILE_STATUS, &result);
     glGetShaderiv(shader_id, GL_INFO_LOG_LENGTH, &info_log_length);
+
+#if defined(__EMSCRIPTEN__)
+    if (result == GL_FALSE && IsWebGLContextLost()) {
+        LogWebGLContextLostOnce("shader compilation");
+        glDeleteShader(shader_id);
+        return 0;
+    }
+    if (result == GL_TRUE) {
+        logged_webgl_context_lost = false;
+    }
+#endif
 
     if (info_log_length > 1) {
         std::vector<char> shader_error(info_log_length);
@@ -90,6 +134,12 @@ GLuint LoadShader(std::string_view source, GLenum type, const std::string& debug
         LOG_ERROR(Render_OpenGL, "Error compiling {} shader {}:\nNo log produced.", debug_type,
                   debug_name);
     }
+#if defined(__EMSCRIPTEN__)
+    if (result == GL_FALSE) {
+        glDeleteShader(shader_id);
+        return 0;
+    }
+#endif
     return shader_id;
 }
 
@@ -98,7 +148,25 @@ GLuint LoadProgram(bool separable_program, std::span<const GLuint> shaders,
     // Link the program
     LOG_DEBUG(Render_OpenGL, "Linking program...");
 
+#if defined(__EMSCRIPTEN__)
+    if (IsWebGLContextLost()) {
+        LogWebGLContextLostOnce("program linking");
+        return 0;
+    }
+#endif
+
     GLuint program_id = glCreateProgram();
+#if defined(__EMSCRIPTEN__)
+    if (program_id == 0) {
+        if (IsWebGLContextLost()) {
+            LogWebGLContextLostOnce("glCreateProgram");
+        } else {
+            LOG_ERROR(Render_OpenGL, "glCreateProgram failed for shader {} (err {})", debug_name,
+                      glGetError());
+        }
+        return 0;
+    }
+#endif
 
     for (GLuint shader : shaders) {
         if (shader != 0) {
@@ -118,9 +186,22 @@ GLuint LoadProgram(bool separable_program, std::span<const GLuint> shaders,
 
     // Check the program
     GLint result = GL_FALSE;
-    GLint info_log_length;
+    GLint info_log_length = 0;
     glGetProgramiv(program_id, GL_LINK_STATUS, &result);
     glGetProgramiv(program_id, GL_INFO_LOG_LENGTH, &info_log_length);
+
+#if defined(__EMSCRIPTEN__)
+    if (result == GL_FALSE && IsWebGLContextLost()) {
+        LogWebGLContextLostOnce("program linking");
+        for (GLuint shader : shaders) {
+            if (shader != 0) {
+                glDetachShader(program_id, shader);
+            }
+        }
+        glDeleteProgram(program_id);
+        return 0;
+    }
+#endif
 
     if (info_log_length > 1) {
         std::vector<char> program_error(info_log_length);
@@ -142,8 +223,12 @@ GLuint LoadProgram(bool separable_program, std::span<const GLuint> shaders,
     }
 
 #if defined(__EMSCRIPTEN__)
-    if (result == GL_TRUE) {
-        glUseProgram(program_id);
+    if (result != GL_TRUE) {
+        glDeleteProgram(program_id);
+        return 0;
+    }
+    logged_webgl_context_lost = false;
+    glUseProgram(program_id);
         const auto set_sampler = [&](const char* name, GLint unit) {
             const GLint loc = glGetUniformLocation(program_id, name);
             if (loc >= 0) {
@@ -168,8 +253,7 @@ GLuint LoadProgram(bool separable_program, std::span<const GLuint> shaders,
         set_block("vs_pica_data", 0);
         set_block("vs_data", 1);
         set_block("fs_data", 2);
-        glUseProgram(0);
-    }
+        glUseProgram(OpenGLState::GetCurState().draw.shader_program);
 #endif
 
     return program_id;

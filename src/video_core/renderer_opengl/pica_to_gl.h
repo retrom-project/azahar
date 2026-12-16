@@ -53,13 +53,23 @@ inline GLenum TextureMinFilterMode(TextureFilter min, TextureFilter mip) {
 inline GLenum WrapMode(Pica::TexturingRegs::TextureConfig::WrapMode mode) {
     static constexpr std::array<GLenum, 8> wrap_mode_table{{
         GL_CLAMP_TO_EDGE,   // WrapMode::ClampToEdge
+#if defined(__EMSCRIPTEN__)
+        // WebGL2 does not support GL_CLAMP_TO_BORDER; fall back to GL_CLAMP_TO_EDGE
+        // so glSamplerParameteri does not emit INVALID_ENUM and leave GL_REPEAT active.
+        GL_CLAMP_TO_EDGE,   // WrapMode::ClampToBorder
+#else
         GL_CLAMP_TO_BORDER, // WrapMode::ClampToBorder
+#endif
         GL_REPEAT,          // WrapMode::Repeat
         GL_MIRRORED_REPEAT, // WrapMode::MirroredRepeat
         // TODO(wwylele): ClampToEdge2 and ClampToBorder2 are not properly implemented here. See the
         // comments in enum WrapMode.
         GL_CLAMP_TO_EDGE,   // WrapMode::ClampToEdge2
+#if defined(__EMSCRIPTEN__)
+        GL_CLAMP_TO_EDGE,   // WrapMode::ClampToBorder2
+#else
         GL_CLAMP_TO_BORDER, // WrapMode::ClampToBorder2
+#endif
         GL_REPEAT,          // WrapMode::Repeat2
         GL_REPEAT,          // WrapMode::Repeat3
     }};

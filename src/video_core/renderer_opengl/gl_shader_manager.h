@@ -52,7 +52,7 @@ public:
 
     void UseFragmentShader(const Pica::RegsInternal& config, const Pica::Shader::UserConfig& user);
 
-    void ApplyTo(OpenGLState& state, bool accurate_mul);
+    bool ApplyTo(OpenGLState& state, bool accurate_mul);
 
     u64 GetProgramID() const;
 

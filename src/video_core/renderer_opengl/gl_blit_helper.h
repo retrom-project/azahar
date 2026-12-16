@@ -5,11 +5,16 @@
 #pragma once
 
 #include "common/math_util.h"
+#if defined(__EMSCRIPTEN__)
+#include <span>
+#include <vector>
+#endif
 #include "video_core/rasterizer_cache/utils.h"
 #include "video_core/renderer_opengl/gl_resource_manager.h"
 #include "video_core/renderer_opengl/gl_state.h"
 
 namespace VideoCore {
+struct BufferTextureCopy;
 struct Extent;
 struct TextureBlit;
 struct TextureCopy;
@@ -30,6 +35,13 @@ public:
     bool ConvertDS24S8ToRGBA8(Surface& source, Surface& dest, const VideoCore::TextureCopy& copy);
 
     bool ConvertRGBA4ToRGB5A1(Surface& source, Surface& dest, const VideoCore::TextureCopy& copy);
+
+#if defined(__EMSCRIPTEN__)
+    /// Reads a depth/depth-stencil surface into staging using a WebGL2 RGBA8 shader pass,
+    /// avoiding glReadPixels(GL_DEPTH_STENCIL / GL_DEPTH_COMPONENT) which WebGL2 forbids.
+    bool DownloadDepthToStaging(Surface& source, const VideoCore::BufferTextureCopy& download,
+                                std::span<u8> staging);
+#endif
 
 private:
     void FilterAnime4K(Surface& surface, const VideoCore::TextureBlit& blit);
@@ -60,6 +72,16 @@ private:
     OGLProgram refine_program;
     OGLProgram d24s8_to_rgba8;
     OGLProgram rgba4_to_rgb5a1;
+
+#if defined(__EMSCRIPTEN__)
+    GLint d24s8_tex_scale_loc{-1};
+    GLint d24s8_tex_offset_loc{-1};
+    GLint rgba4_tex_scale_loc{-1};
+    GLint rgba4_tex_offset_loc{-1};
+    OGLTexture download_rgba_tex;
+    VideoCore::Extent download_rgba_extent{};
+    std::vector<u8> download_rgba_buffer;
+#endif
 
     OGLTexture temp_tex;
     VideoCore::Extent temp_extent{};

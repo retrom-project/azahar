@@ -71,8 +71,7 @@ private:
     static constexpr std::size_t cache_line_count = 16;
 
     Common::StaticLRUCache<std::size_t, std::array<u8, cache_line_size>, cache_line_count> cache;
-    // TODO(PabloMK7): Make cache thread safe, read the comment in CacheReady function.
-    // std::shared_mutex cache_mutex;
+    std::shared_mutex cache_mutex;
 
     DirectRomFSReader() = default;
 

@@ -52,6 +52,8 @@
  */
 
 #include <algorithm>
+#include <bit>
+#include <cmath>
 #include "common/logging/log.h"
 #include "core/arm/skyeye_common/vfp/asm_vfp.h"
 #include "core/arm/skyeye_common/vfp/vfp.h"
@@ -1167,8 +1169,222 @@ static struct op fops[] = {
 #define FREG_BANK(x) ((x) & 0x0c)
 #define FREG_IDX(x) ((x) & 3)
 
+static inline bool IsNormalOrZeroF64(u64 bits) noexcept {
+    const u64 abs_bits = bits & 0x7FFFFFFFFFFFFFFFULL;
+    return abs_bits == 0ULL ||
+           (abs_bits >= 0x0010000000000000ULL && abs_bits < 0x7FF0000000000000ULL);
+}
+
+static inline bool IsNotNaNF64(u64 bits) noexcept {
+    return (bits & 0x7FFFFFFFFFFFFFFFULL) <= 0x7FF0000000000000ULL;
+}
+
+static inline u64 ReadDoubleBits(const ARMul_State* state, unsigned int reg) noexcept {
+    return (static_cast<u64>(state->ExtReg[reg * 2 + 1]) << 32) |
+           static_cast<u64>(state->ExtReg[reg * 2]);
+}
+
+static inline void WriteDoubleBits(ARMul_State* state, unsigned int reg, u64 bits) noexcept {
+    state->ExtReg[reg * 2] = static_cast<u32>(bits);
+    state->ExtReg[reg * 2 + 1] = static_cast<u32>(bits >> 32);
+}
+
 u32 vfp_double_cpdo(ARMul_State* state, u32 inst, u32 fpscr) {
-    u32 op = inst & FOP_MASK;
+    constexpr u32 FAST_DISALLOWED_MASK = FPSCR_RMODE_MASK | FPSCR_IDE | FPSCR_IXE | FPSCR_UFE |
+                                         FPSCR_OFE | FPSCR_DZE | FPSCR_IOE;
+    const u32 op = inst & FOP_MASK;
+
+    if ((fpscr & FAST_DISALLOWED_MASK) == 0u) [[likely]] {
+        if (op != FOP_EXT) [[likely]] {
+            const unsigned int dd = vfp_get_dd(inst);
+            if ((fpscr & FPSCR_LENGTH_MASK) == 0u || FREG_BANK(dd) == 0u) [[likely]] {
+                const unsigned int dn = vfp_get_dn(inst);
+                const unsigned int dm = vfp_get_dm(inst);
+                const u64 bn = ReadDoubleBits(state, dn);
+                const u64 bm = ReadDoubleBits(state, dm);
+                if (IsNormalOrZeroF64(bn) && IsNormalOrZeroF64(bm)) [[likely]] {
+                    const double fn = std::bit_cast<double>(bn);
+                    const double fm = std::bit_cast<double>(bm);
+                    double res{};
+                    bool ok = true;
+                    switch (FOP_TO_IDX(op)) {
+                    case 0: { // fmac: dd = dd + dn * dm
+                        const u64 bd = ReadDoubleBits(state, dd);
+                        if (!IsNormalOrZeroF64(bd)) {
+                            ok = false;
+                            break;
+                        }
+                        res = std::bit_cast<double>(bd) + (fn * fm);
+                        break;
+                    }
+                    case 1: { // fmsc: dd = -dd + dn * dm
+                        const u64 bd = ReadDoubleBits(state, dd);
+                        if (!IsNormalOrZeroF64(bd)) {
+                            ok = false;
+                            break;
+                        }
+                        res = (-std::bit_cast<double>(bd)) + (fn * fm);
+                        break;
+                    }
+                    case 2: // fmul
+                        res = fn * fm;
+                        break;
+                    case 3: // fadd
+                        res = fn + fm;
+                        break;
+                    case 4: { // fnmac: dd = dd - dn * dm
+                        const u64 bd = ReadDoubleBits(state, dd);
+                        if (!IsNormalOrZeroF64(bd)) {
+                            ok = false;
+                            break;
+                        }
+                        res = std::bit_cast<double>(bd) - (fn * fm);
+                        break;
+                    }
+                    case 5: { // fnmsc: dd = -dd - dn * dm
+                        const u64 bd = ReadDoubleBits(state, dd);
+                        if (!IsNormalOrZeroF64(bd)) {
+                            ok = false;
+                            break;
+                        }
+                        res = (-std::bit_cast<double>(bd)) - (fn * fm);
+                        break;
+                    }
+                    case 6: // fnmul
+                        res = -(fn * fm);
+                        break;
+                    case 7: // fsub
+                        res = fn - fm;
+                        break;
+                    case 8: // fdiv
+                        if ((bm & 0x7FFFFFFFFFFFFFFFULL) == 0ULL) {
+                            ok = false;
+                            break;
+                        }
+                        res = fn / fm;
+                        break;
+                    default:
+                        ok = false;
+                        break;
+                    }
+                    if (ok) {
+                        const u64 br = std::bit_cast<u64>(res);
+                        if (IsNormalOrZeroF64(br)) [[likely]] {
+                            WriteDoubleBits(state, dd, br);
+                            return 0;
+                        }
+                    }
+                }
+            }
+        } else {
+            const u32 ext_idx = FEXT_TO_IDX(inst);
+            switch (ext_idx) {
+            case 0x00: { // fcpy
+                const unsigned int dd = vfp_get_dd(inst);
+                if ((fpscr & FPSCR_LENGTH_MASK) == 0u || FREG_BANK(dd) == 0u) {
+                    WriteDoubleBits(state, dd, ReadDoubleBits(state, vfp_get_dm(inst)));
+                    return 0;
+                }
+                break;
+            }
+            case 0x01: { // fabs
+                const unsigned int dd = vfp_get_dd(inst);
+                if ((fpscr & FPSCR_LENGTH_MASK) == 0u || FREG_BANK(dd) == 0u) {
+                    WriteDoubleBits(state, dd,
+                                    ReadDoubleBits(state, vfp_get_dm(inst)) & 0x7FFFFFFFFFFFFFFFULL);
+                    return 0;
+                }
+                break;
+            }
+            case 0x02: { // fneg
+                const unsigned int dd = vfp_get_dd(inst);
+                if ((fpscr & FPSCR_LENGTH_MASK) == 0u || FREG_BANK(dd) == 0u) {
+                    WriteDoubleBits(state, dd,
+                                    ReadDoubleBits(state, vfp_get_dm(inst)) ^ 0x8000000000000000ULL);
+                    return 0;
+                }
+                break;
+            }
+            case 0x03: { // fsqrt
+                const unsigned int dd = vfp_get_dd(inst);
+                const u64 bm = ReadDoubleBits(state, vfp_get_dm(inst));
+                if (((fpscr & FPSCR_LENGTH_MASK) == 0u || FREG_BANK(dd) == 0u) &&
+                    IsNormalOrZeroF64(bm) && (bm & 0x8000000000000000ULL) == 0ULL) {
+                    const double res = std::sqrt(std::bit_cast<double>(bm));
+                    const u64 br = std::bit_cast<u64>(res);
+                    if (IsNormalOrZeroF64(br)) [[likely]] {
+                        WriteDoubleBits(state, dd, br);
+                        return 0;
+                    }
+                }
+                break;
+            }
+            case 0x08: // fcmp
+            case 0x09: { // fcmpe
+                const u64 bd = ReadDoubleBits(state, vfp_get_dd(inst));
+                const u64 bm = ReadDoubleBits(state, vfp_get_dm(inst));
+                if (IsNotNaNF64(bd) && IsNotNaNF64(bm)) [[likely]] {
+                    const double fd = std::bit_cast<double>(bd);
+                    const double fm = std::bit_cast<double>(bm);
+                    if (fd == fm) {
+                        return FPSCR_ZFLAG | FPSCR_CFLAG;
+                    }
+                    return (fd < fm) ? FPSCR_NFLAG : FPSCR_CFLAG;
+                }
+                break;
+            }
+            case 0x0A: // fcmpz
+            case 0x0B: { // fcmpez
+                const u64 bd = ReadDoubleBits(state, vfp_get_dd(inst));
+                if (IsNotNaNF64(bd)) [[likely]] {
+                    const double fd = std::bit_cast<double>(bd);
+                    if (fd == 0.0) {
+                        return FPSCR_ZFLAG | FPSCR_CFLAG;
+                    }
+                    return (fd < 0.0) ? FPSCR_NFLAG : FPSCR_CFLAG;
+                }
+                break;
+            }
+            case 0x10: { // fuito (sM -> dD)
+                const u32 bm = state->ExtReg[vfp_get_sm(inst)];
+                WriteDoubleBits(state, vfp_get_dd(inst),
+                                std::bit_cast<u64>(static_cast<double>(bm)));
+                return 0;
+            }
+            case 0x11: { // fsito (sM -> dD)
+                const u32 bm = state->ExtReg[vfp_get_sm(inst)];
+                WriteDoubleBits(state, vfp_get_dd(inst),
+                                std::bit_cast<u64>(static_cast<double>(static_cast<s32>(bm))));
+                return 0;
+            }
+            case 0x19: { // ftouiz (dM -> sD)
+                const u64 bm = ReadDoubleBits(state, vfp_get_dm(inst));
+                if (IsNormalOrZeroF64(bm)) [[likely]] {
+                    const double fm = std::bit_cast<double>(bm);
+                    if (fm >= 0.0 && fm < 4294967296.0) {
+                        state->ExtReg[vfp_get_sd(inst)] = static_cast<u32>(fm);
+                        return 0;
+                    }
+                }
+                break;
+            }
+            case 0x1B: { // ftosiz (dM -> sD)
+                const u64 bm = ReadDoubleBits(state, vfp_get_dm(inst));
+                if (IsNormalOrZeroF64(bm)) [[likely]] {
+                    const double fm = std::bit_cast<double>(bm);
+                    if (fm >= -2147483648.0 && fm < 2147483648.0) {
+                        state->ExtReg[vfp_get_sd(inst)] = static_cast<u32>(static_cast<s32>(fm));
+                        return 0;
+                    }
+                }
+                break;
+            }
+            default:
+                break;
+            }
+        }
+    }
+
     u32 exceptions = 0;
     unsigned int dest;
     unsigned int dn = vfp_get_dn(inst);

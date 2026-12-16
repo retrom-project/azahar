@@ -38,6 +38,11 @@ public:
     /// Checks if the pipeline needs a direct input from index buffer
     bool NeedIndexInput() const;
 
+    /// Returns true if a geometry shader backend is currently active
+    bool HasBackend() const noexcept {
+        return backend != nullptr;
+    }
+
     /// Submits an index from index buffer. Call this only when NeedIndexInput returns true
     void SubmitIndex(unsigned int val);
 

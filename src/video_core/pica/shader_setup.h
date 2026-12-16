@@ -56,10 +56,12 @@ private:
         program_code_hash_dirty = true;
         program_code_pending_fixup = true;
         has_fixup = false;
+        cached_shader = nullptr;
     }
 
     void MakeSwizzleDataDirty() {
         swizzle_data_hash_dirty = true;
+        cached_shader = nullptr;
     }
 
 public:
@@ -178,6 +180,7 @@ private:
         ar & has_fixup;
         if (Archive::is_loading::value) {
             uniforms_dirty = true;
+            cached_shader = nullptr;
         }
     }
 };

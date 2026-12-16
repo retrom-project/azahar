@@ -284,6 +284,7 @@ public:
         filter.ParseFilterString(Settings::values.log_filter.GetValue());
         instance = std::unique_ptr<Impl, decltype(&Deleter)>(new Impl(callback, filter), Deleter);
         initialization_in_progress_suppress_logging = false;
+        logging_initialized = true;
     }
 #endif
     static void Initialize(std::string_view log_file) {
@@ -318,6 +319,10 @@ public:
 
     void SetGlobalFilter(const Filter& f) {
         filter = f;
+    }
+
+    bool CheckFilter(Class log_class, Level log_level) const {
+        return filter.CheckMessage(log_class, log_level);
     }
 
     bool SetRegexFilter(const std::string& regex) {
@@ -599,8 +604,12 @@ void FmtLogMessageImpl(Class log_class, Level log_level, const char* filename,
     }
 
     if (logging_initialized) [[likely]] {
-        Impl::Instance().PushEntry(log_class, log_level, filename, line_num, function,
-                                   fmt::vformat(format, args));
+        auto& impl = Impl::Instance();
+        if (!impl.CheckFilter(log_class, log_level)) {
+            return;
+        }
+        impl.PushEntry(log_class, log_level, filename, line_num, function,
+                       fmt::vformat(format, args));
     } else {
         // In the rare case that logging occurs before initialization, write the
         // message to stderr to preserve useful debug information.

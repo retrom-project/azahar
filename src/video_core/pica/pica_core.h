@@ -53,6 +53,12 @@ private:
 
     void LoadVertices(bool is_indexed);
 
+#if defined(__EMSCRIPTEN__)
+    void FlushDeferredTriangles();
+
+    bool CanDeferSmallDraw() const;
+#endif
+
 public:
     union Regs {
         static constexpr std::size_t NUM_REGS = 0x732;
@@ -296,6 +302,10 @@ private:
         ar & cmd_list;
         if (Archive::is_loading::value) {
             dirty_regs.SetAllDirty();
+#if defined(__EMSCRIPTEN__)
+            has_deferred_triangles = false;
+            deferred_vertex_estimate = 0;
+#endif
         }
     }
 
@@ -318,6 +328,10 @@ private:
     PrimitiveAssembler primitive_assembler;
     CommandList cmd_list;
     std::unique_ptr<ShaderEngine> shader_engine;
+#if defined(__EMSCRIPTEN__)
+    bool has_deferred_triangles = false;
+    u32 deferred_vertex_estimate = 0;
+#endif
 };
 
 #define GPU_REG_INDEX(field_name) (offsetof(Pica::PicaCore::Regs, field_name) / sizeof(u32))

@@ -9,6 +9,9 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#endif
 
 #ifdef ENABLE_OPENGL
 #include "glad/glad.h"
@@ -39,10 +42,12 @@
 #endif
 #include "common/logging/backend.h"
 #include "common/logging/filter.h"
+#include "common/scope_exit.h"
 #include "common/settings.h"
 #include "common/string_util.h"
 #include "core/core.h"
 #include "core/frontend/applets/default_applets.h"
+#include "core/frontend/applets/swkbd.h"
 #include "core/frontend/image_interface.h"
 #include "core/hle/kernel/kernel.h"
 #include "core/hle/kernel/memory.h"
@@ -56,7 +61,11 @@
 
 class CitraLibRetro {
 public:
+#if defined(__EMSCRIPTEN__) && defined(NDEBUG)
+    CitraLibRetro() : log_filter(Common::Log::Level::Info) {}
+#else
     CitraLibRetro() : log_filter(Common::Log::Level::Debug) {}
+#endif
 
     Common::Log::Filter log_filter;
     std::unique_ptr<EmuWindow_LibRetro> emu_window;
@@ -88,11 +97,27 @@ void retro_init() {
     LibRetro::Input::Init();
 }
 
+#ifdef __EMSCRIPTEN__
+static void CloseRetromSoftwareKeyboard() {
+    EM_ASM({
+        if (typeof Module.retromCloseSoftwareKeyboard === "function") {
+            Module.retromCloseSoftwareKeyboard();
+        }
+    });
+}
+#endif
+
 void retro_deinit() {
     LOG_DEBUG(Frontend, "Shutting down core...");
+#ifdef __EMSCRIPTEN__
+    CloseRetromSoftwareKeyboard();
+#endif
     if (Core::System::GetInstance().IsPoweredOn()) {
         Core::System::GetInstance().Shutdown();
     }
+#ifdef __EMSCRIPTEN__
+    LibRetro::ClearAudioBuffer();
+#endif
 
     LibRetro::Input::Shutdown();
 
@@ -290,12 +315,20 @@ void retro_run() {
     }
 
 #ifdef ENABLE_OPENGL
-    if (Settings::values.graphics_api.GetValue() == Settings::GraphicsAPI::OpenGL) {
-        // We can't assume that the frontend has been nice and preserved all OpenGL settings. Reset.
-        auto last_state = OpenGL::OpenGLState::GetCurState();
+    const bool is_opengl =
+        Settings::values.graphics_api.GetValue() == Settings::GraphicsAPI::OpenGL;
+    if (is_opengl) {
+        // Frontend (e.g. RetroArch gl2 screenshot/menu/overlay) may have mutated GL state.
         ResetGLState();
-        last_state.Apply();
     }
+    SCOPE_EXIT({
+        if (is_opengl) {
+            // Never return to RetroArch with an Azahar VAO/FBO bound: RetroArch's GL2/GLES2
+            // driver (e.g. cmd_take_screenshot / gl2_read_viewport) does not bind VAO 0 and
+            // would clobber sw_vao / hw_vao vertex attribute pointers and enable masks.
+            ResetGLState();
+        }
+    });
 #endif
 
     while (!emu_instance->emu_window->HasSubmittedFrame()) {
@@ -318,6 +351,9 @@ void retro_run() {
             LibRetro::DisplayMessage(msg.c_str());
         }
     }
+#ifdef __EMSCRIPTEN__
+    LibRetro::FlushAudio();
+#endif
 }
 
 static void setup_memory_maps() {
@@ -841,7 +877,13 @@ static void context_destroy() {
 
 void retro_reset() {
     LOG_DEBUG(Frontend, "retro_reset");
+#ifdef __EMSCRIPTEN__
+    CloseRetromSoftwareKeyboard();
+#endif
     Core::System::GetInstance().Shutdown();
+#ifdef __EMSCRIPTEN__
+    LibRetro::ClearAudioBuffer();
+#endif
     emu_instance->game_loaded = do_load_game();
 }
 
@@ -938,7 +980,13 @@ bool retro_load_game(const struct retro_game_info* info) {
 
 void retro_unload_game() {
     LOG_DEBUG(Frontend, "Unloading game...");
+#ifdef __EMSCRIPTEN__
+    CloseRetromSoftwareKeyboard();
+#endif
     Core::System::GetInstance().Shutdown();
+#ifdef __EMSCRIPTEN__
+    LibRetro::ClearAudioBuffer();
+#endif
 }
 
 unsigned retro_get_region() {
@@ -966,7 +1014,7 @@ bool retro_load_game_special(unsigned game_type, const struct retro_game_info* i
 /// so the pending count may not decrease monotonically. In practice games reach quiescent
 /// points between frames; the 5-second timeout (matching RunLoop's existing handler)
 /// covers the pathological case.
-static bool DrainAsyncOperations(Core::System& system) {
+static bool DrainAsyncOperations(Core::System& system, bool allow_emscripten_yield = false) {
     if (!system.KernelRunning() || !system.Kernel().AreAsyncOperationsPending()) {
         return true;
     }
@@ -974,22 +1022,70 @@ static bool DrainAsyncOperations(Core::System& system) {
     emu_instance->emu_window->suppressPresentation = true;
     auto start = std::chrono::steady_clock::now();
 
-    while (system.Kernel().AreAsyncOperationsPending()) {
+    while (system.KernelRunning() && system.Kernel().AreAsyncOperationsPending()) {
         if (std::chrono::steady_clock::now() - start > std::chrono::seconds(5)) {
             LOG_ERROR(Frontend, "Timed out waiting for async operations to complete");
             emu_instance->emu_window->suppressPresentation = false;
+#ifdef __EMSCRIPTEN__
+            LibRetro::ClearAudioBuffer();
+#endif
             return false;
         }
+#ifdef __EMSCRIPTEN__
+        // Yield to the browser event loop when called from an Asyncify-capable
+        // main-loop callback (e.g. retro_unserialize) so pthread Range reads
+        // waiting on main-thread retromContentRead messages can complete.
+        if (allow_emscripten_yield) {
+            emscripten_sleep(1);
+            if (!system.KernelRunning() || !system.Kernel().AreAsyncOperationsPending()) {
+                break;
+            }
+        }
+#else
+        (void)allow_emscripten_yield;
+#endif
         auto result = system.RunLoop();
         if (result != Core::System::ResultStatus::Success) {
             emu_instance->emu_window->suppressPresentation = false;
+#ifdef __EMSCRIPTEN__
+            LibRetro::ClearAudioBuffer();
+#endif
             return false;
         }
     }
 
     emu_instance->emu_window->suppressPresentation = false;
+#ifdef __EMSCRIPTEN__
+    LibRetro::ClearAudioBuffer();
+#endif
     return true;
 }
+
+#ifdef __EMSCRIPTEN__
+extern "C" EMSCRIPTEN_KEEPALIVE int retrom_async_ops_pending(void) {
+    auto& system = Core::System::GetInstance();
+    return (system.IsPoweredOn() && system.KernelRunning() &&
+            system.Kernel().AreAsyncOperationsPending())
+               ? 1
+               : 0;
+}
+
+extern "C" EMSCRIPTEN_KEEPALIVE int retrom_swkbd_submit(const char* text, int button) {
+    auto& system = Core::System::GetInstance();
+    if (!system.IsPoweredOn()) {
+        return -1;
+    }
+    auto swkbd = system.GetSoftwareKeyboard();
+    if (!swkbd) {
+        return -1;
+    }
+    if (button < 0 || button > 255) {
+        return static_cast<int>(Frontend::ValidationError::ButtonOutOfRange);
+    }
+    const std::string value = text ? std::string{text} : std::string{};
+    return static_cast<int>(swkbd->Finalize(value, static_cast<u8>(button)));
+}
+#endif
 
 std::optional<std::vector<u8>> savestate = {};
 
@@ -998,7 +1094,20 @@ size_t retro_serialize_size() {
     if (!system.IsPoweredOn())
         return 0;
 
-    if (!DrainAsyncOperations(system)) {
+#ifdef ENABLE_OPENGL
+    const bool is_opengl =
+        Settings::values.graphics_api.GetValue() == Settings::GraphicsAPI::OpenGL;
+    if (is_opengl) {
+        ResetGLState();
+    }
+    SCOPE_EXIT({
+        if (is_opengl) {
+            ResetGLState();
+        }
+    });
+#endif
+
+    if (!DrainAsyncOperations(system, false)) {
         savestate.reset();
         return 0;
     }
@@ -1028,13 +1137,31 @@ bool retro_unserialize(const void* data, size_t size) {
     if (!system.IsPoweredOn())
         return false;
 
-    if (!DrainAsyncOperations(system)) {
+#ifdef ENABLE_OPENGL
+    const bool is_opengl =
+        Settings::values.graphics_api.GetValue() == Settings::GraphicsAPI::OpenGL;
+    if (is_opengl) {
+        ResetGLState();
+    }
+    SCOPE_EXIT({
+        if (is_opengl) {
+            ResetGLState();
+        }
+    });
+#endif
+
+    if (!DrainAsyncOperations(system, true)) {
         return false;
     }
 
     std::vector<u8> buffer(static_cast<const u8*>(data), static_cast<const u8*>(data) + size);
     try {
-        return system.LoadStateBuffer(std::move(buffer));
+        bool ok = system.LoadStateBuffer(std::move(buffer));
+#ifdef __EMSCRIPTEN__
+        CloseRetromSoftwareKeyboard();
+        LibRetro::ClearAudioBuffer();
+#endif
+        return ok;
     } catch (const std::exception& e) {
         LOG_ERROR(Frontend, "Error loading state: {}", e.what());
         return false;

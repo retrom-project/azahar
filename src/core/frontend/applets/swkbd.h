@@ -43,6 +43,7 @@ struct KeyboardConfig {
     ButtonConfig button_config;
     AcceptedInput accept_mode; /// What kinds of input are accepted (blank/empty/fixed width)
     bool multiline_mode;       /// True if the keyboard accepts multiple lines of input
+    bool password_mode = false; /// True if the input should be concealed as a password
     u16 max_text_length;       /// Maximum number of letters allowed if its a text input
     u16 max_digits;            /// Maximum number of numbers allowed if its a number input
     std::string hint_text;     /// Displayed in the field as a hint before

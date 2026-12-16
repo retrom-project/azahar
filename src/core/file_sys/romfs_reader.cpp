@@ -3,6 +3,7 @@
 // Refer to the license.txt file included.
 
 #include <algorithm>
+#include <mutex>
 #include <vector>
 #include <cryptopp/aes.h>
 #include <cryptopp/modes.h>
@@ -33,16 +34,28 @@ std::size_t DirectRomFSReader::ReadFile(std::size_t offset, std::size_t length, 
         return length;
     }
 
-    // TODO(PabloMK7): Make cache thread safe, read the comment in CacheReady function.
-    // std::unique_lock<std::shared_mutex> read_guard(cache_mutex);
     for (const auto& seg : segments) {
         std::size_t read_size = cache_line_size;
         std::size_t page = OffsetToPage(seg.first);
-        // Check if segment is in cache
-        auto cache_entry = cache.request(page);
-        if (!cache_entry.first) {
-            // If not found, read from disk and cache the data
-            read_size = file->ReadAtBytes(cache_entry.second.data(), read_size, file_offset + page);
+        std::array<u8, cache_line_size> line{};
+        bool hit = false;
+        {
+            std::unique_lock<std::shared_mutex> write_guard(cache_mutex);
+            if (cache.contains(page)) {
+                auto cache_entry = cache.request(page);
+                line = cache_entry.second;
+                hit = true;
+            }
+        }
+        if (!hit) {
+            // Release cache_mutex while performing blocking/Range I/O so concurrent readers
+            // never stall on pthread I/O.
+            read_size = file->ReadAtBytes(line.data(), read_size, file_offset + page);
+            if (read_size == cache_line_size) {
+                std::unique_lock<std::shared_mutex> write_guard(cache_mutex);
+                auto cache_entry = cache.request(page);
+                cache_entry.second = line;
+            }
             LOG_TRACE(Service_FS, "RomFS Cache MISS: page={}, length={}, into={}", page, seg.second,
                       (seg.first - page));
         } else {
@@ -53,8 +66,7 @@ std::size_t DirectRomFSReader::ReadFile(std::size_t offset, std::size_t length, 
             (read_size > (seg.first - page))
                 ? std::min((seg.first - page) + seg.second, read_size) - (seg.first - page)
                 : 0;
-        std::memcpy(buffer + read_progress, cache_entry.second.data() + (seg.first - page),
-                    copy_amount);
+        std::memcpy(buffer + read_progress, line.data() + (seg.first - page), copy_amount);
         read_progress += copy_amount;
     }
     return read_progress;
@@ -65,24 +77,26 @@ bool DirectRomFSReader::AllowsCachedReads() const {
 }
 
 bool DirectRomFSReader::CacheReady(std::size_t file_offset, std::size_t length) {
+#ifdef __EMSCRIPTEN__
+    // Always route RomFS reads through the RunAsync pthread worker on WebAssembly so
+    // main-thread ARM11 emulation never requires Asyncify instrumentation or races with
+    // concurrent LRU cache eviction between CacheReady() and ReadFile().
+    (void)file_offset;
+    (void)length;
+    return false;
+#else
     auto segments = BreakupRead(file_offset, length);
     if (segments.size() == 1 && segments[0].second > cache_line_size) {
         return false;
     } else {
-        // TODO(PabloMK7): Since the LRU cache is not thread safe, a lock must be used.
-        // However, this completely breaks the point of using a cache, because
-        // smaller reads may be blocked by bigger reads. For now, always return
-        // data being in cache to prevent the need of a lock, and only read data
-        // asynchronously if it is too big to use the cache.
-        /*
         std::shared_lock<std::shared_mutex> read_guard(cache_mutex);
-        for (auto it = segments.begin(); it != segments.end(); it++) {
-            if (!cache.contains(OffsetToPage(it->first)))
+        for (const auto& seg : segments) {
+            if (!cache.contains(OffsetToPage(seg.first)))
                 return false;
         }
-        */
         return true;
     }
+#endif
 }
 
 std::vector<std::pair<std::size_t, std::size_t>> DirectRomFSReader::BreakupRead(

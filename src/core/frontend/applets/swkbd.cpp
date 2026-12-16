@@ -6,6 +6,7 @@
 #include <cctype>
 #ifdef __EMSCRIPTEN__
 #include <cstdlib>
+#include <emscripten.h>
 extern "C" char* EmulatorJSShowKeyboard(const char* hint, int max_length, int password_mode);
 #endif
 #include "common/assert.h"
@@ -154,11 +155,50 @@ void DefaultKeyboard::Execute(const Frontend::KeyboardConfig& config_) {
     SoftwareKeyboard::Execute(config_);
 
 #ifdef __EMSCRIPTEN__
+    const std::string button0 =
+        this->config.button_text.size() > 0 ? this->config.button_text[0] : std::string{};
+    const std::string button1 =
+        this->config.button_text.size() > 1 ? this->config.button_text[1] : std::string{};
+    const std::string button2 =
+        this->config.button_text.size() > 2 ? this->config.button_text[2] : std::string{};
+    const int filter_mask = (this->config.filters.prevent_digit ? 1 : 0) |
+                            (this->config.filters.prevent_at ? 2 : 0) |
+                            (this->config.filters.prevent_percent ? 4 : 0) |
+                            (this->config.filters.prevent_backslash ? 8 : 0);
+    // Non-blocking host dialog: HLE::Applets::SoftwareKeyboard::Update() polls DataReady()
+    // each frame without suspending the WASM stack via Asyncify.
+    const int opened = EM_ASM_INT(
+        {
+            if (typeof Module.retromOpenSoftwareKeyboard !== "function") {
+                return 0;
+            }
+            Module.retromOpenSoftwareKeyboard({
+                hint: UTF8ToString($0),
+                maxLength: $1,
+                buttonConfig: $2,
+                acceptMode: $3,
+                multiline: !!$4,
+                password: !!$5,
+                maxDigits: $6,
+                filterMask: $7,
+                buttonText: [UTF8ToString($8), UTF8ToString($9), UTF8ToString($10)],
+            });
+            return 1;
+        },
+        this->config.hint_text.c_str(), static_cast<int>(this->config.max_text_length),
+        static_cast<int>(this->config.button_config), static_cast<int>(this->config.accept_mode),
+        this->config.multiline_mode ? 1 : 0, this->config.password_mode ? 1 : 0,
+        static_cast<int>(this->config.max_digits), filter_mask, button0.c_str(), button1.c_str(),
+        button2.c_str());
+    if (opened) {
+        return;
+    }
+
     const char* hint = this->config.hint_text.empty()
                            ? "Enter text:"
                            : this->config.hint_text.c_str();
     const int max_length = static_cast<int>(this->config.max_text_length);
-    char* js_result = EmulatorJSShowKeyboard(hint, max_length, 0);
+    char* js_result = EmulatorJSShowKeyboard(hint, max_length, this->config.password_mode ? 1 : 0);
 
     const bool cancelled = js_result == nullptr;
     std::string text = cancelled ? std::string{} : std::string{js_result};
@@ -182,7 +222,23 @@ void DefaultKeyboard::Execute(const Frontend::KeyboardConfig& config_) {
     default:
         UNREACHABLE();
     }
-    Finalize(text, cancelled ? cancel_button : ok_button);
+    const u8 chosen_button = cancelled ? cancel_button : ok_button;
+    if (Finalize(text, chosen_button) != ValidationError::None) {
+        // Guard against permanent soft-lock when ButtonConfig::Single rejects empty/cancel input.
+        auto cfg = Service::CFG::GetModule(system);
+        std::u16string fallback_u16 = cfg ? cfg->GetUsername() : std::u16string{};
+        if (fallback_u16.empty()) {
+            fallback_u16 = u"Player";
+        }
+        if (this->config.max_text_length > 0 && fallback_u16.size() > this->config.max_text_length) {
+            fallback_u16.resize(this->config.max_text_length);
+        }
+        const std::string fallback = Common::UTF16ToUTF8(fallback_u16);
+        if (Finalize(fallback, ok_button) != ValidationError::None) {
+            data = {fallback, ok_button};
+            data_ready = true;
+        }
+    }
 #else
     auto cfg = Service::CFG::GetModule(system);
     std::string username = Common::UTF16ToUTF8(cfg->GetUsername());
@@ -205,6 +261,15 @@ void DefaultKeyboard::Execute(const Frontend::KeyboardConfig& config_) {
 
 void DefaultKeyboard::ShowError(const std::string& error) {
     LOG_ERROR(Applet_SWKBD, "Default keyboard text is unaccepted! error: {}", error);
+#ifdef __EMSCRIPTEN__
+    EM_ASM(
+        {
+            if (typeof Module.retromShowSoftwareKeyboardError === "function") {
+                Module.retromShowSoftwareKeyboardError(UTF8ToString($0));
+            }
+        },
+        error.c_str());
+#endif
 }
 
 } // namespace Frontend

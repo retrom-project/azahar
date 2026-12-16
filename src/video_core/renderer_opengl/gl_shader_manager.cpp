@@ -6,9 +6,14 @@
 #include <mutex>
 #include <set>
 #include <span>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <variant>
+#if defined(__EMSCRIPTEN__)
+#include <emscripten.h>
+#endif
 #include "common/hash.h"
 #include "common/settings.h"
 #include "core/frontend/emu_window.h"
@@ -17,6 +22,7 @@
 #include "video_core/renderer_opengl/gl_resource_manager.h"
 #include "video_core/renderer_opengl/gl_shader_disk_cache.h"
 #include "video_core/renderer_opengl/gl_shader_manager.h"
+#include "video_core/renderer_opengl/gl_shader_util.h"
 #include "video_core/renderer_opengl/gl_state.h"
 #include "video_core/shader/generator/glsl_fs_shader_gen.h"
 #include "video_core/shader/generator/glsl_shader_gen.h"
@@ -26,6 +32,72 @@ using namespace Pica::Shader::Generator;
 using Pica::Shader::FSConfig;
 
 namespace OpenGL {
+
+#if defined(__EMSCRIPTEN__)
+namespace {
+
+bool ShouldUseWebGLD3D11VertexShaderGuard() {
+    const int enable = EM_ASM_INT({
+        if (typeof Module !== 'undefined' &&
+            typeof Module.retromForceWebGLD3D11Guard === 'boolean') {
+            return Module.retromForceWebGLD3D11Guard ? 1 : 0;
+        }
+        try {
+            var gl =
+                (typeof GL !== 'undefined' && GL.currentContext) ? GL.currentContext.GLctx : null;
+            if (!gl) {
+                return 0;
+            }
+            var renderer = '';
+            var dbg = gl.getExtension('WEBGL_debug_renderer_info');
+            if (dbg) {
+                renderer = String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || '');
+            }
+            if (!renderer) {
+                renderer = String(gl.getParameter(gl.RENDERER) || '');
+            }
+            if (/direct3d|d3d11|d3d9/i.test(renderer)) {
+                return 1;
+            }
+            // If WEBGL_debug_renderer_info is privacy-masked on Windows and the backend is not
+            // explicitly OpenGL/Vulkan/Metal, assume ANGLE's default Direct3D11 backend.
+            var ua = (typeof navigator !== 'undefined' && navigator.userAgent)
+                         ? String(navigator.userAgent)
+                         : '';
+            var platform = (typeof navigator !== 'undefined' && navigator.platform)
+                               ? String(navigator.platform)
+                               : '';
+            if (/windows|win32|win64/i.test(ua + ' ' + platform) &&
+                !/vulkan|opengl|metal/i.test(renderer)) {
+                return 1;
+            }
+            return 0;
+        } catch (e) {
+            return 0;
+        }
+    });
+    return enable != 0;
+}
+
+bool IsComplexWebGLD3D11VertexShader(std::string_view source) {
+    // Windows Chrome ANGLE Direct3D11 synchronously compiles every linked (VS, FS) pair via
+    // Microsoft FXC, which aggressively inlines subroutines and can exceed the Windows GPU
+    // watchdog timeout on large multi-subroutine PICA uber-shaders or irreducible
+    // `while (true) { switch (jmp_to) }` state machines. Falling back to the WASM-SIMD software
+    // vertex shader for only those shaders keeps normal 3DS vertex shaders on the GPU.
+    constexpr std::size_t MAX_D3D11_VS_BYTES = 20 * 1024;
+    if (source.size() > MAX_D3D11_VS_BYTES) {
+        return true;
+    }
+    if (source.find("while (true)") != std::string_view::npos &&
+        source.find("switch (jmp_to)") != std::string_view::npos) {
+        return true;
+    }
+    return false;
+}
+
+} // namespace
+#endif
 
 static u64 GetUniqueIdentifier(const Pica::RegsInternal& regs, const ProgramCode& code) {
     std::size_t hash = 0;
@@ -197,7 +269,8 @@ template <typename KeyConfigType, typename ExtraConfigType,
           GLenum ShaderType>
 class ShaderDoubleCache {
 public:
-    explicit ShaderDoubleCache(bool _separable) : separable{_separable} {}
+    explicit ShaderDoubleCache(bool _separable, bool _guard_complex_d3d11 = false)
+        : separable{_separable}, guard_complex_d3d11{_guard_complex_d3d11} {}
     std::tuple<u64, GLuint, std::optional<std::string>> Get(const KeyConfigType& key,
                                                             const ExtraConfigType& extra,
                                                             const Pica::ShaderSetup& setup) {
@@ -210,24 +283,79 @@ public:
                 shader_map[key_hash] = nullptr;
                 return {0, 0, std::nullopt};
             }
+#if defined(__EMSCRIPTEN__)
+            if constexpr (ShaderType == GL_VERTEX_SHADER) {
+                if (guard_complex_d3d11 && IsComplexWebGLD3D11VertexShader(program)) {
+                    LOG_INFO(Render_OpenGL,
+                             "Using software VS for complex PICA vertex shader ({} bytes) under "
+                             "WebGL2 D3D11 guard",
+                             program.size());
+                    shader_map[key_hash] = nullptr;
+                    return {0, 0, std::nullopt};
+                }
+            }
+            if (IsWebGLContextLost()) {
+                return {0, 0, std::nullopt};
+            }
+            const u64 program_hash = program.Hash();
+            if (blacklisted_program_hashes.contains(program_hash)) {
+                shader_map[key_hash] = nullptr;
+                return {0, 0, std::nullopt};
+            }
+#else
+            const u64 program_hash = program.Hash();
+#endif
 
             auto [iter, new_shader] =
-                shader_cache.emplace(program.Hash(), OGLShaderStage{separable});
+                shader_cache.emplace(program_hash, OGLShaderStage{separable});
             OGLShaderStage& cached_shader = iter->second;
             if (new_shader) {
                 result = std::move(program);
                 cached_shader.Create((*result).c_str(), ShaderType);
             }
+            const GLuint handle = cached_shader.GetHandle();
+#if defined(__EMSCRIPTEN__)
+            if (handle == 0 || blacklisted_handles.contains(handle)) {
+                if (!IsWebGLContextLost()) {
+                    blacklisted_program_hashes.insert(program_hash);
+                    shader_map[key_hash] = nullptr;
+                }
+                return {0, 0, std::nullopt};
+            }
+            handle_to_program_hash[handle] = program_hash;
+#endif
             shader_map[key_hash] = &cached_shader;
-            return {key_hash, cached_shader.GetHandle(), std::move(result)};
+            return {key_hash, handle, std::move(result)};
         }
 
         if (map_it->second == nullptr) {
             return {0, 0, std::nullopt};
         }
 
-        return {key_hash, map_it->second->GetHandle(), std::nullopt};
+        const GLuint handle = map_it->second->GetHandle();
+#if defined(__EMSCRIPTEN__)
+        if (handle == 0 || blacklisted_handles.contains(handle)) {
+            map_it->second = nullptr;
+            return {0, 0, std::nullopt};
+        }
+#endif
+        return {key_hash, handle, std::nullopt};
     }
+
+#if defined(__EMSCRIPTEN__)
+    void Blacklist(u64 key_hash, GLuint handle) {
+        if (key_hash != 0) {
+            shader_map[key_hash] = nullptr;
+        }
+        if (handle != 0) {
+            blacklisted_handles.insert(handle);
+            if (const auto it = handle_to_program_hash.find(handle);
+                it != handle_to_program_hash.end()) {
+                blacklisted_program_hashes.insert(it->second);
+            }
+        }
+    }
+#endif
 
     void Inject(const KeyConfigType& key, std::string decomp, OGLProgram&& program) {
         OGLShaderStage stage{separable};
@@ -247,8 +375,14 @@ public:
 
 private:
     bool separable;
+    bool guard_complex_d3d11;
     std::unordered_map<u64, OGLShaderStage*> shader_map;
     std::unordered_map<u64, OGLShaderStage> shader_cache;
+#if defined(__EMSCRIPTEN__)
+    std::unordered_set<GLuint> blacklisted_handles;
+    std::unordered_set<u64> blacklisted_program_hashes;
+    std::unordered_map<GLuint, u64> handle_to_program_hash;
+#endif
 };
 
 using ProgrammableVertexShaders =
@@ -262,7 +396,12 @@ using FragmentShaders = ShaderCache<FSConfig, &GLSL::GenerateFragmentShader, GL_
 class ShaderProgramManager::Impl {
 public:
     explicit Impl(const Driver& driver, u64 title_id, bool separable)
-        : separable(separable), programmable_vertex_shaders(separable),
+        : separable(separable),
+#if defined(__EMSCRIPTEN__)
+          programmable_vertex_shaders(separable, ShouldUseWebGLD3D11VertexShaderGuard()),
+#else
+          programmable_vertex_shaders(separable),
+#endif
           trivial_vertex_shader(driver, separable), fixed_geometry_shaders(separable),
           fragment_shaders(separable), disk_cache(title_id, separable) {
         if (separable) {
@@ -271,7 +410,11 @@ public:
         profile = Pica::Shader::Profile{
             .has_separable_shaders = separable,
             .has_clip_planes = driver.HasClipCullDistance(),
+#if defined(__EMSCRIPTEN__)
+            .has_geometry_shader = false,
+#else
             .has_geometry_shader = true,
+#endif
             .has_custom_border_color = true,
             .has_fragment_shader_interlock = driver.HasArbFragmentShaderInterlock(),
             // TODO: This extension requires GLSL 450 / OpenGL 4.5 context.
@@ -326,6 +469,9 @@ public:
 
     FragmentShaders fragment_shaders;
     std::unordered_map<u64, OGLProgram> program_cache;
+#if defined(__EMSCRIPTEN__)
+    std::unordered_set<u64> failed_programs;
+#endif
     OGLPipeline pipeline;
     ShaderDiskCache disk_cache;
 
@@ -335,11 +481,20 @@ public:
 
         // Enable the geometry-shader only if we are actually doing per-fragment lighting
         // and care about proper quaternions. Otherwise just use standard vertex+fragment shaders.
+#if defined(__EMSCRIPTEN__)
+        // WebGL2 / OpenGL ES 3.0 does not support geometry shaders; emit vertex outputs directly.
+        const bool use_geometry_shader = false;
+        // Avoid expanding every PICA multiply/dot into 3x isnan + 3x mix on WebGL2, keeping
+        // ANGLE/FXC HLSL vertex shaders compact and fast to link.
+        (void)accurate_mul;
+        res.sanitize_mul = false;
+#else
         const bool use_geometry_shader = !config.state.lighting_disable;
+        res.sanitize_mul = accurate_mul;
+#endif
 
         res.use_clip_planes = profile.has_clip_planes;
         res.use_geometry_shader = use_geometry_shader;
-        res.sanitize_mul = accurate_mul;
         res.separable_shader = separable;
         res.load_flags.fill(AttribLoadFlags::Float);
 
@@ -422,7 +577,7 @@ void ShaderProgramManager::UseFragmentShader(const Pica::RegsInternal& regs,
     }
 }
 
-void ShaderProgramManager::ApplyTo(OpenGLState& state, bool accurate_mul) {
+bool ShaderProgramManager::ApplyTo(OpenGLState& state, bool accurate_mul) {
     if (impl->separable) {
         if (driver.HasBug(DriverBug::ShaderStageChangeFreeze)) {
             glUseProgramStages(
@@ -435,7 +590,46 @@ void ShaderProgramManager::ApplyTo(OpenGLState& state, bool accurate_mul) {
         glUseProgramStages(impl->pipeline.handle, GL_FRAGMENT_SHADER_BIT, impl->current.fs);
         state.draw.shader_program = 0;
         state.draw.program_pipeline = impl->pipeline.handle;
+        return true;
     } else {
+#if defined(__EMSCRIPTEN__)
+        if (impl->current.vs == 0 || impl->current.fs == 0 || IsWebGLContextLost()) {
+            state.draw.shader_program = 0;
+            return false;
+        }
+        // On non-separable WebGL2 (no GS, no program binary cache), key directly on the
+        // deduplicated (vs, fs) shader handles so configs sharing a compiled VS never relink.
+        const u64 unique_identifier = (static_cast<u64>(impl->current.vs) << 32) |
+                                      static_cast<u64>(impl->current.fs);
+        OGLProgram& cached_program = impl->program_cache[unique_identifier];
+        if (cached_program.handle == 0) {
+            if (impl->failed_programs.contains(unique_identifier)) {
+                state.draw.shader_program = 0;
+                return false;
+            }
+            cached_program.Create(false,
+                                  std::array{impl->current.vs, impl->current.gs, impl->current.fs});
+            if (cached_program.handle == 0) {
+                if (!IsWebGLContextLost()) {
+                    impl->failed_programs.insert(unique_identifier);
+                    if (impl->current.vs_hash != 0) {
+                        LOG_WARNING(Render_OpenGL,
+                                    "Blacklisting programmable VS (hash {:016x}) after link "
+                                    "failure; falling back to software VS",
+                                    impl->current.vs_hash);
+                        impl->programmable_vertex_shaders.Blacklist(impl->current.vs_hash,
+                                                                    impl->current.vs);
+                    }
+                }
+                state.draw.shader_program = 0;
+                return false;
+            }
+            auto& disk_cache = impl->disk_cache;
+            disk_cache.SaveDumpToFile(unique_identifier, cached_program.handle, accurate_mul);
+        }
+        state.draw.shader_program = cached_program.handle;
+        return true;
+#else
         const u64 unique_identifier = impl->current.GetConfigHash();
         OGLProgram& cached_program = impl->program_cache[unique_identifier];
         if (cached_program.handle == 0) {
@@ -445,6 +639,8 @@ void ShaderProgramManager::ApplyTo(OpenGLState& state, bool accurate_mul) {
             disk_cache.SaveDumpToFile(unique_identifier, cached_program.handle, accurate_mul);
         }
         state.draw.shader_program = cached_program.handle;
+        return true;
+#endif
     }
 }
 

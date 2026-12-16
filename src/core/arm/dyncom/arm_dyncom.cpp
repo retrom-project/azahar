@@ -32,8 +32,7 @@ void ARM_DynCom::Step() {
 }
 
 void ARM_DynCom::ClearInstructionCache() {
-    state->instruction_cache.clear();
-    trans_cache_buf_top = 0;
+    state->ClearInstructionCache();
 }
 
 void ARM_DynCom::InvalidateCacheRange(u32, std::size_t) {
@@ -41,11 +40,15 @@ void ARM_DynCom::InvalidateCacheRange(u32, std::size_t) {
 }
 
 void ARM_DynCom::SetPageTable(const std::shared_ptr<Memory::PageTable>& page_table) {
+    if (current_page_table == page_table) {
+        return;
+    }
+    current_page_table = page_table;
     ClearInstructionCache();
 }
 
 std::shared_ptr<Memory::PageTable> ARM_DynCom::GetPageTable() const {
-    return nullptr;
+    return current_page_table;
 }
 
 void ARM_DynCom::SetPC(u32 pc) {

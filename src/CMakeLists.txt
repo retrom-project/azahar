@@ -109,9 +109,13 @@ else()
         -Wall
         # In case a flag isn't supported on e.g. a certain architecture, don't error.
         -Wno-unused-command-line-argument
-        # Build fortification options
-        -fstack-protector-strong
     )
+    if (NOT EMSCRIPTEN)
+        add_compile_options(
+            # Build fortification options
+            -fstack-protector-strong
+        )
+    endif()
     if (NOT ENABLE_LIBRETRO)
         add_compile_options(
             -Wp,-D_GLIBCXX_ASSERTIONS

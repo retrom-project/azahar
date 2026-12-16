@@ -204,5 +204,8 @@ private:
     SoftwareKeyboardConfig config;
 
     std::shared_ptr<Frontend::SoftwareKeyboard> frontend_applet;
+#ifdef __EMSCRIPTEN__
+    bool pending_frontend_execute = false;
+#endif
 };
 } // namespace HLE::Applets

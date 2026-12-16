@@ -83,6 +83,9 @@ void GPU::InvalidateRegion(PAddr addr, u32 size) {
 
 void GPU::ClearAll(bool flush) {
     impl->rasterizer->ClearAll(flush);
+    if (impl->renderer) {
+        impl->renderer->ResetDisplayTextures();
+    }
 }
 
 void GPU::Execute(const Service::GSP::Command& command) {

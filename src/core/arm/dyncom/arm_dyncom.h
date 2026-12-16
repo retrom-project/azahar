@@ -59,6 +59,7 @@ private:
 
     Core::System& system;
     std::unique_ptr<ARMul_State> state;
+    std::shared_ptr<Memory::PageTable> current_page_table;
 };
 
 } // namespace Core
