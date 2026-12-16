@@ -29,10 +29,10 @@ class RomFSReader {
 public:
     virtual ~RomFSReader() = default;
 
-    virtual std::size_t GetSize() const = 0;
-    virtual std::size_t ReadFile(std::size_t offset, std::size_t length, u8* buffer) = 0;
+    virtual u64 GetSize() const = 0;
+    virtual std::size_t ReadFile(u64 offset, std::size_t length, u8* buffer) = 0;
     virtual bool AllowsCachedReads() const = 0;
-    virtual bool CacheReady(std::size_t file_offset, std::size_t length) = 0;
+    virtual bool CacheReady(u64 file_offset, std::size_t length) = 0;
 
 private:
     template <class Archive>
@@ -45,21 +45,20 @@ private:
  */
 class DirectRomFSReader : public RomFSReader {
 public:
-    DirectRomFSReader(std::unique_ptr<FileUtil::IOFile>&& file, std::size_t file_offset,
-                      std::size_t data_size)
+    DirectRomFSReader(std::unique_ptr<FileUtil::IOFile>&& file, u64 file_offset, u64 data_size)
         : file(std::move(file)), file_offset(file_offset), data_size(data_size) {}
 
     ~DirectRomFSReader() override = default;
 
-    std::size_t GetSize() const override {
+    u64 GetSize() const override {
         return data_size;
     }
 
-    std::size_t ReadFile(std::size_t offset, std::size_t length, u8* buffer) override;
+    std::size_t ReadFile(u64 offset, std::size_t length, u8* buffer) override;
 
     bool AllowsCachedReads() const override;
 
-    bool CacheReady(std::size_t file_offset, std::size_t length) override;
+    bool CacheReady(u64 file_offset, std::size_t length) override;
 
 private:
     std::unique_ptr<FileUtil::IOFile> file;
@@ -70,17 +69,16 @@ private:
     static constexpr std::size_t cache_line_size = (1 << 13); // About 8KB
     static constexpr std::size_t cache_line_count = 16;
 
-    Common::StaticLRUCache<std::size_t, std::array<u8, cache_line_size>, cache_line_count> cache;
+    Common::StaticLRUCache<u64, std::array<u8, cache_line_size>, cache_line_count> cache;
     std::shared_mutex cache_mutex;
 
     DirectRomFSReader() = default;
 
-    std::size_t OffsetToPage(std::size_t offset) {
-        return Common::AlignDown<std::size_t>(offset, cache_line_size);
+    u64 OffsetToPage(u64 offset) {
+        return Common::AlignDown<u64>(offset, cache_line_size);
     }
 
-    std::vector<std::pair<std::size_t, std::size_t>> BreakupRead(std::size_t offset,
-                                                                 std::size_t length);
+    std::vector<std::pair<u64, std::size_t>> BreakupRead(u64 offset, std::size_t length);
 
     template <class Archive>
     void serialize(Archive& ar, const unsigned int) {
@@ -102,15 +100,15 @@ public:
 
     ~ArticRomFSReader() override;
 
-    std::size_t GetSize() const override {
+    u64 GetSize() const override {
         return data_size;
     }
 
-    std::size_t ReadFile(std::size_t offset, std::size_t length, u8* buffer) override;
+    std::size_t ReadFile(u64 offset, std::size_t length, u8* buffer) override;
 
     bool AllowsCachedReads() const override;
 
-    bool CacheReady(std::size_t file_offset, std::size_t length) override;
+    bool CacheReady(u64 file_offset, std::size_t length) override;
 
     Loader::ResultStatus OpenStatus() {
         return load_status;
@@ -124,7 +122,7 @@ public:
 
 private:
     std::shared_ptr<Network::ArticBase::Client> client;
-    size_t data_size = 0;
+    u64 data_size = 0;
     s32 romfs_handle = -1;
     Loader::ResultStatus load_status;
 

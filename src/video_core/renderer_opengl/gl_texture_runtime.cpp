@@ -727,6 +727,11 @@ Framebuffer::Framebuffer(TextureRuntime& runtime, const VideoCore::FramebufferPa
     if (shadow_rendering && !color) {
         return;
     }
+#if defined(__EMSCRIPTEN__)
+    if (shadow_rendering) {
+        return;
+    }
+#endif
 
     if (color) {
         attachments[0] = color->Handle();

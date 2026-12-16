@@ -2,6 +2,8 @@
 // Licensed under GPLv2 or any later version
 // Refer to the license.txt file included.
 
+#include <algorithm>
+#include <cstring>
 #include <boost/serialization/shared_ptr.hpp>
 #include <boost/serialization/vector.hpp>
 #include "common/archives.h"
@@ -345,9 +347,18 @@ void Module::APTInterface::GetWirelessRebootInfo(Kernel::HLERequestContext& ctx)
 
     LOG_WARNING(Service_APT, "called size={:08X}", size);
 
+    constexpr std::size_t max_default_size = 0x10;
+    const std::size_t out_size = std::min<std::size_t>(
+        size, std::max(max_default_size, apt->wireless_reboot_info.size()));
+    std::vector<u8> out(out_size, 0);
+    if (!apt->wireless_reboot_info.empty() && !out.empty()) {
+        const std::size_t copy_size = std::min(out.size(), apt->wireless_reboot_info.size());
+        std::memcpy(out.data(), apt->wireless_reboot_info.data(), copy_size);
+    }
+
     IPC::RequestBuilder rb = rp.MakeBuilder(1, 2);
     rb.Push(ResultSuccess);
-    rb.PushStaticBuffer(apt->wireless_reboot_info, 0);
+    rb.PushStaticBuffer(std::move(out), 0);
 }
 
 void Module::APTInterface::NotifyToWait(Kernel::HLERequestContext& ctx) {

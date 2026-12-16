@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <vector>
 #include <fmt/format.h>
 #include "common/literals.h"
@@ -262,6 +263,44 @@ ResultStatus AppLoader_NCCH::LoadExec(std::shared_ptr<Kernel::Process>& process)
     return ResultStatus::Error;
 }
 
+static std::optional<u32> ResolveNativeRegionFromProductCode(const u8 (&product_code)[0x10]) {
+    const auto code = Common::StringFromFixedZeroTerminatedBuffer(
+        reinterpret_cast<const char*>(product_code), sizeof(product_code));
+    if (code.size() < 10) {
+        return std::nullopt;
+    }
+    if ((!code.starts_with("CTR-") && !code.starts_with("KTR-")) || code[5] != '-') {
+        return std::nullopt;
+    }
+    switch (code[9]) {
+    case 'J':
+        return 0; // JPN
+    case 'E':
+        return 1; // USA
+    case 'P':
+    case 'D':
+    case 'F':
+    case 'I':
+    case 'S':
+    case 'H':
+    case 'X':
+    case 'Y':
+    case 'Z':
+        return 2; // EUR
+    case 'U':
+        return 3; // AUS
+    case 'C':
+        return 4; // CHN
+    case 'K':
+        return 5; // KOR
+    case 'W':
+        return 6; // TWN
+    default:
+        // 'A' (worldwide multi-region) and unknown suffixes stay unnarrowed.
+        return std::nullopt;
+    }
+}
+
 void AppLoader_NCCH::ParseRegionLockoutInfo(u64 program_id) {
     if (Settings::values.region_value.GetValue() != Settings::REGION_VALUE_AUTO_SELECT) {
         return;
@@ -285,6 +324,16 @@ void AppLoader_NCCH::ParseRegionLockoutInfo(u64 program_id) {
         const auto region = Core::GetSystemTitleRegion(program_id);
         if (region.has_value()) {
             preferred_regions.push_back(region.value());
+        }
+    }
+
+    if (preferred_regions.size() > 1) {
+        const auto native_region =
+            ResolveNativeRegionFromProductCode(base_ncch.ncch_header.product_code);
+        if (native_region.has_value() &&
+            std::find(preferred_regions.begin(), preferred_regions.end(), *native_region) !=
+                preferred_regions.end()) {
+            preferred_regions = {*native_region};
         }
     }
 }

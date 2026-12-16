@@ -483,17 +483,18 @@ void LayeredFS::RebuildMetadata() {
                 header.file_metadata_table.length);
 }
 
-std::size_t LayeredFS::GetSize() const {
+u64 LayeredFS::GetSize() const {
     return metadata.size() + current_data_offset;
 }
 
-std::size_t LayeredFS::ReadFile(std::size_t offset, std::size_t length, u8* buffer) {
+std::size_t LayeredFS::ReadFile(u64 offset, std::size_t length, u8* buffer) {
     ASSERT_MSG(offset + length <= GetSize(), "Out of bound");
 
     std::size_t read_size = 0;
     if (offset < metadata.size()) {
         // First read the metadata
-        const auto to_read = std::min(metadata.size() - offset, length);
+        const auto to_read =
+            static_cast<std::size_t>(std::min<u64>(metadata.size() - offset, length));
         std::memcpy(buffer, metadata.data() + offset, to_read);
         read_size += to_read;
         offset = 0;
@@ -507,13 +508,13 @@ std::size_t LayeredFS::ReadFile(std::size_t offset, std::size_t length, u8* buff
         const auto relative_offset = offset - current->first;
         std::size_t to_read{};
         if (current->second->relocation.size > relative_offset) {
-            to_read = std::min<std::size_t>(current->second->relocation.size - relative_offset,
-                                            length - read_size);
+            to_read = static_cast<std::size_t>(std::min<u64>(
+                current->second->relocation.size - relative_offset, length - read_size));
         }
         const auto alignment =
-            std::min<std::size_t>(Common::AlignUp(current->second->relocation.size, 16) -
-                                      relative_offset,
-                                  length - read_size) -
+            static_cast<std::size_t>(std::min<u64>(
+                Common::AlignUp(current->second->relocation.size, 16) - relative_offset,
+                length - read_size)) -
             to_read;
 
         // Read the file in different ways depending on relocation type

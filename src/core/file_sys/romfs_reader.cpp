@@ -19,8 +19,11 @@ SERIALIZE_EXPORT_IMPL(FileSys::DirectRomFSReader)
 
 namespace FileSys {
 
-std::size_t DirectRomFSReader::ReadFile(std::size_t offset, std::size_t length, u8* buffer) {
-    length = std::min(length, static_cast<std::size_t>(data_size) - offset);
+std::size_t DirectRomFSReader::ReadFile(u64 offset, std::size_t length, u8* buffer) {
+    if (offset >= data_size) {
+        return 0;
+    }
+    length = static_cast<std::size_t>(std::min<u64>(length, data_size - offset));
     if (length == 0)
         return 0; // Crypto++ does not like zero size buffer
 
@@ -36,7 +39,7 @@ std::size_t DirectRomFSReader::ReadFile(std::size_t offset, std::size_t length, 
 
     for (const auto& seg : segments) {
         std::size_t read_size = cache_line_size;
-        std::size_t page = OffsetToPage(seg.first);
+        u64 page = OffsetToPage(seg.first);
         std::array<u8, cache_line_size> line{};
         bool hit = false;
         {
@@ -62,11 +65,12 @@ std::size_t DirectRomFSReader::ReadFile(std::size_t offset, std::size_t length, 
             LOG_TRACE(Service_FS, "RomFS Cache HIT: page={}, length={}, into={}", page, seg.second,
                       (seg.first - page));
         }
+        const std::size_t page_offset = static_cast<std::size_t>(seg.first - page);
         std::size_t copy_amount =
-            (read_size > (seg.first - page))
-                ? std::min((seg.first - page) + seg.second, read_size) - (seg.first - page)
+            (read_size > page_offset)
+                ? std::min(page_offset + seg.second, read_size) - page_offset
                 : 0;
-        std::memcpy(buffer + read_progress, line.data() + (seg.first - page), copy_amount);
+        std::memcpy(buffer + read_progress, line.data() + page_offset, copy_amount);
         read_progress += copy_amount;
     }
     return read_progress;
@@ -76,7 +80,7 @@ bool DirectRomFSReader::AllowsCachedReads() const {
     return true;
 }
 
-bool DirectRomFSReader::CacheReady(std::size_t file_offset, std::size_t length) {
+bool DirectRomFSReader::CacheReady(u64 file_offset, std::size_t length) {
 #ifdef __EMSCRIPTEN__
     // Always route RomFS reads through the RunAsync pthread worker on WebAssembly so
     // main-thread ARM11 emulation never requires Asyncify instrumentation or races with
@@ -99,10 +103,10 @@ bool DirectRomFSReader::CacheReady(std::size_t file_offset, std::size_t length) 
 #endif
 }
 
-std::vector<std::pair<std::size_t, std::size_t>> DirectRomFSReader::BreakupRead(
-    std::size_t offset, std::size_t length) {
+std::vector<std::pair<u64, std::size_t>> DirectRomFSReader::BreakupRead(u64 offset,
+                                                                        std::size_t length) {
 
-    std::vector<std::pair<std::size_t, std::size_t>> ret;
+    std::vector<std::pair<u64, std::size_t>> ret;
 
     // Reads bigger than the cache line size will probably never hit again
     if (length > cache_line_size) {
@@ -110,10 +114,11 @@ std::vector<std::pair<std::size_t, std::size_t>> DirectRomFSReader::BreakupRead(
         return ret;
     }
 
-    std::size_t curr_offset = offset;
+    u64 curr_offset = offset;
     while (length) {
-        std::size_t next_page = OffsetToPage(curr_offset + cache_line_size);
-        std::size_t curr_page_len = std::min(length, next_page - curr_offset);
+        u64 next_page = OffsetToPage(curr_offset + cache_line_size);
+        std::size_t curr_page_len =
+            static_cast<std::size_t>(std::min<u64>(length, next_page - curr_offset));
         ret.push_back(std::make_pair(curr_offset, curr_page_len));
         curr_offset = next_page;
         length -= curr_page_len;
@@ -181,7 +186,7 @@ ArticRomFSReader::ArticRomFSReader(std::shared_ptr<Network::ArticBase::Client>& 
         return;
     }
 
-    data_size = static_cast<size_t>(*reinterpret_cast<u64*>(size_buf->first));
+    data_size = *reinterpret_cast<u64*>(size_buf->first);
     load_status = Loader::ResultStatus::Success;
 }
 
@@ -194,9 +199,12 @@ ArticRomFSReader::~ArticRomFSReader() {
     }
 }
 
-std::size_t ArticRomFSReader::ReadFile(std::size_t offset, std::size_t length, u8* buffer) {
-    length = std::min(length, static_cast<std::size_t>(data_size) - offset);
-    auto res = cache.Read(romfs_handle, offset, length, buffer);
+std::size_t ArticRomFSReader::ReadFile(u64 offset, std::size_t length, u8* buffer) {
+    if (offset >= data_size) {
+        return 0;
+    }
+    length = static_cast<std::size_t>(std::min<u64>(length, data_size - offset));
+    auto res = cache.Read(romfs_handle, static_cast<std::size_t>(offset), length, buffer);
     if (res.Failed())
         return 0;
     return res.Unwrap();
@@ -206,8 +214,8 @@ bool ArticRomFSReader::AllowsCachedReads() const {
     return true;
 }
 
-bool ArticRomFSReader::CacheReady(std::size_t file_offset, std::size_t length) {
-    return cache.CacheReady(file_offset, length);
+bool ArticRomFSReader::CacheReady(u64 file_offset, std::size_t length) {
+    return cache.CacheReady(static_cast<std::size_t>(file_offset), length);
 }
 
 void ArticRomFSReader::CloseFile() {

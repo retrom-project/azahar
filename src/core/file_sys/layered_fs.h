@@ -48,8 +48,8 @@ public:
                        std::string patch_ext_path, bool load_relocations = true);
     ~LayeredFS() override;
 
-    std::size_t GetSize() const override;
-    std::size_t ReadFile(std::size_t offset, std::size_t length, u8* buffer) override;
+    u64 GetSize() const override;
+    std::size_t ReadFile(u64 offset, std::size_t length, u8* buffer) override;
 
     bool DumpRomFS(const std::string& target_path);
 
@@ -57,7 +57,7 @@ public:
         return false;
     }
 
-    bool CacheReady(std::size_t file_offset, std::size_t length) override {
+    bool CacheReady(u64 file_offset, std::size_t length) override {
         return false;
     }
 

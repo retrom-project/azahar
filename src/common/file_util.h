@@ -326,7 +326,7 @@ public:
 
     /// Returns the amount of bytes read
     template <typename T>
-    std::size_t ReadAtArray(T* data, std::size_t length, std::size_t offset) {
+    std::size_t ReadAtArray(T* data, std::size_t length, u64 offset) {
         static_assert(std::is_trivially_copyable_v<T>,
                       "Given array does not consist of trivially copyable objects");
 
@@ -357,7 +357,7 @@ public:
     }
 
     template <typename T>
-    std::size_t ReadAtBytes(T* data, std::size_t length, std::size_t offset) {
+    std::size_t ReadAtBytes(T* data, std::size_t length, u64 offset) {
         static_assert(std::is_trivially_copyable_v<T>, "T must be trivially copyable");
         return ReadAtArray(reinterpret_cast<char*>(data), length, offset);
     }
@@ -487,7 +487,7 @@ protected:
     virtual bool Open();
 
     virtual std::size_t ReadImpl(void* data, std::size_t length, std::size_t data_size);
-    virtual std::size_t ReadAtImpl(void* data, std::size_t byte_count, std::size_t offset);
+    virtual std::size_t ReadAtImpl(void* data, std::size_t byte_count, u64 offset);
     virtual std::size_t WriteImpl(const void* data, std::size_t length, std::size_t data_size);
 
     virtual bool SeekImpl(s64 off, int origin);
@@ -547,7 +547,7 @@ private:
     std::unique_ptr<CryptoIOFileImpl> impl;
 
     std::size_t ReadImpl(void* data, std::size_t length, std::size_t data_size) override;
-    std::size_t ReadAtImpl(void* data, std::size_t byte_count, std::size_t offset) override;
+    std::size_t ReadAtImpl(void* data, std::size_t byte_count, u64 offset) override;
     std::size_t WriteImpl(const void* data, std::size_t length, std::size_t data_size) override;
 
     bool SeekImpl(s64 off, int origin) override;
