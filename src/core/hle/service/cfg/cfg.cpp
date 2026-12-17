@@ -765,6 +765,11 @@ ResultVal<void*> Module::GetConfigBlockPointer(u32 block_id, u32 size, AccessFla
 }
 
 Result Module::GetConfigBlock(u32 block_id, u32 size, AccessFlag accesss_flag, void* output) {
+    if (block_id == LanguageBlockID && !preferred_region_chosen &&
+        Settings::values.region_value.GetValue() == Settings::REGION_VALUE_AUTO_SELECT) {
+        UpdatePreferredRegionCode();
+    }
+
     bool get_from_artic =
         block_id == ConsoleUniqueID2BlockID &&
         (static_cast<u16>(accesss_flag) & static_cast<u16>(AccessFlag::UserRead)) != 0;
@@ -967,6 +972,9 @@ void Module::SaveMCUConfig() {
 
 Module::Module(Core::System& system_) : system(system_) {
     LoadConfigNANDSaveFile();
+#ifdef HAVE_LIBRETRO
+    SetSystemLanguage(LibRetro::settings.language_value);
+#endif
     LoadMCUConfig();
     (void)GetMacAddress();
     // Check the config savegame EULA Version and update it to 0x7F7F if necessary

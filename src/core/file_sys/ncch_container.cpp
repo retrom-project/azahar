@@ -112,12 +112,12 @@ static bool LZSS_Decompress(std::span<const u8> compressed, std::span<u8> decomp
     return true;
 }
 
-NCCHContainer::NCCHContainer(const std::string& filepath, u32 ncch_offset, u32 partition)
+NCCHContainer::NCCHContainer(const std::string& filepath, u64 ncch_offset, u32 partition)
     : ncch_offset(ncch_offset), partition(partition), filepath(filepath) {
     file = std::make_unique<FileUtil::IOFile>(filepath, "rb");
 }
 
-Loader::ResultStatus NCCHContainer::OpenFile(const std::string& filepath_, u32 ncch_offset_,
+Loader::ResultStatus NCCHContainer::OpenFile(const std::string& filepath_, u64 ncch_offset_,
                                              u32 partition_) {
     filepath = filepath_;
     ncch_offset = ncch_offset_;
@@ -167,7 +167,7 @@ Loader::ResultStatus NCCHContainer::LoadHeader() {
             file->ReadBytes(&ncsd_header, sizeof(NCSD_Header));
             ASSERT(Loader::MakeMagic('N', 'C', 'S', 'D') == ncsd_header.magic);
             ASSERT(partition < 8);
-            ncch_offset = ncsd_header.partitions[partition].offset * kBlockSize;
+            ncch_offset = static_cast<u64>(ncsd_header.partitions[partition].offset) * kBlockSize;
             file->Seek(ncch_offset, SEEK_SET);
             file->ReadBytes(&ncch_header, sizeof(NCCH_Header));
         }
@@ -214,7 +214,7 @@ Loader::ResultStatus NCCHContainer::Load() {
             file = std::make_unique<FileUtil::Z3DSReadIOFile>(std::move(file));
         }
 
-        size_t file_size;
+        u64 file_size;
         for (int i = 0; i < 2; i++) {
             if (!file->IsOpen()) {
                 return Loader::ResultStatus::Error;
@@ -236,7 +236,8 @@ Loader::ResultStatus NCCHContainer::Load() {
                 file->ReadBytes(&ncsd_header, sizeof(NCSD_Header));
                 ASSERT(Loader::MakeMagic('N', 'C', 'S', 'D') == ncsd_header.magic);
                 ASSERT(partition < 8);
-                ncch_offset = ncsd_header.partitions[partition].offset * kBlockSize;
+                ncch_offset =
+                    static_cast<u64>(ncsd_header.partitions[partition].offset) * kBlockSize;
                 file->Seek(ncch_offset, SEEK_SET);
                 file->ReadBytes(&ncch_header, sizeof(NCCH_Header));
             }
@@ -351,13 +352,13 @@ Loader::ResultStatus NCCHContainer::Load() {
 
         // DLC can have an ExeFS and a RomFS but no extended header
         if (ncch_header.exefs_size) {
-            exefs_offset = ncch_header.exefs_offset * block_size;
-            u32 exefs_size = ncch_header.exefs_size * block_size;
+            exefs_offset = static_cast<u64>(ncch_header.exefs_offset) * block_size;
+            u64 exefs_size = static_cast<u64>(ncch_header.exefs_size) * block_size;
 
             LOG_DEBUG(Service_FS, "ExeFS offset:                0x{:08X}", exefs_offset);
             LOG_DEBUG(Service_FS, "ExeFS size:                  0x{:08X}", exefs_size);
 
-            file->Seek(exefs_offset + ncch_offset, SEEK_SET);
+            file->Seek(static_cast<s64>(exefs_offset + ncch_offset), SEEK_SET);
             if (file->ReadBytes(&exefs_header, sizeof(ExeFs_Header)) != sizeof(ExeFs_Header))
                 return Loader::ResultStatus::Error;
 
@@ -450,11 +451,11 @@ Loader::ResultStatus NCCHContainer::LoadSectionExeFS(const char* name, std::vect
     // instead of the ExeFS.
     if (std::strcmp(name, "logo") == 0) {
         if (ncch_header.logo_region_offset && ncch_header.logo_region_size) {
-            std::size_t logo_offset = ncch_header.logo_region_offset * block_size;
-            std::size_t logo_size = ncch_header.logo_region_size * block_size;
+            u64 logo_offset = static_cast<u64>(ncch_header.logo_region_offset) * block_size;
+            std::size_t logo_size = static_cast<std::size_t>(ncch_header.logo_region_size) * block_size;
 
             buffer.resize(logo_size);
-            file->Seek(ncch_offset + logo_offset, SEEK_SET);
+            file->Seek(static_cast<s64>(ncch_offset + logo_offset), SEEK_SET);
 
             if (file->ReadBytes(buffer.data(), logo_size) != logo_size) {
                 LOG_ERROR(Service_FS, "Could not read NCCH logo");
@@ -481,8 +482,9 @@ Loader::ResultStatus NCCHContainer::LoadSectionExeFS(const char* name, std::vect
                       section.offset, section.size, section.name);
 
             s64 section_offset =
-                is_proto ? section.offset
-                         : (section.offset + exefs_offset + sizeof(ExeFs_Header) + ncch_offset);
+                is_proto ? static_cast<s64>(section.offset)
+                         : static_cast<s64>(static_cast<u64>(section.offset) + exefs_offset +
+                                            sizeof(ExeFs_Header) + ncch_offset);
             exefs_file->Seek(section_offset, SEEK_SET);
 
             size_t section_size = is_proto ? Common::AlignUp(section.size, 0x10) : section.size;
@@ -504,6 +506,40 @@ Loader::ResultStatus NCCHContainer::LoadSectionExeFS(const char* name, std::vect
                 buffer.resize(section_size);
                 if (exefs_file->ReadBytes(buffer.data(), section_size) != section_size)
                     return Loader::ResultStatus::Error;
+
+                // Some repacked images leave ExHeader CompressExefsCode unset even though
+                // the ExeFS .code payload is still BLZ-compressed. Detect that mismatch
+                // structurally via the ExHeader segment page sum + BLZ footer before decoding.
+                if (strcmp(section.name, ".code") == 0 && has_exheader && !is_proto &&
+                    section_size >= 8) {
+                    const u64 expected_uncompressed =
+                        (static_cast<u64>(exheader_header.codeset_info.text.num_max_pages) +
+                         exheader_header.codeset_info.ro.num_max_pages +
+                         exheader_header.codeset_info.data.num_max_pages) *
+                        0x1000ULL;
+                    if (section_size < expected_uncompressed) {
+                        u32 top_and_hdr = 0;
+                        u32 extra = 0;
+                        std::memcpy(&top_and_hdr, buffer.data() + section_size - 8, sizeof(u32));
+                        std::memcpy(&extra, buffer.data() + section_size - 4, sizeof(u32));
+                        const u32 hdr_size = (top_and_hdr >> 24) & 0xFF;
+                        const u32 buf_top = top_and_hdr & 0xFFFFFF;
+                        if (hdr_size >= 8 && hdr_size <= 0xB && buf_top >= hdr_size &&
+                            buf_top <= section_size && extra > 0 &&
+                            static_cast<u64>(section_size) + extra == expected_uncompressed) {
+                            std::vector<u8> decompressed(
+                                static_cast<std::size_t>(expected_uncompressed));
+                            if (LZSS_Decompress(buffer, decompressed)) {
+                                LOG_WARNING(
+                                    Service_FS,
+                                    "ExHeader CompressExefsCode flag unset for BLZ-compressed "
+                                    ".code ({} -> {} bytes); using decompressed payload",
+                                    section_size, decompressed.size());
+                                buffer = std::move(decompressed);
+                            }
+                        }
+                    }
+                }
             }
 
             return Loader::ResultStatus::Success;
@@ -624,8 +660,9 @@ Loader::ResultStatus NCCHContainer::ReadRomFS(std::shared_ptr<RomFSReader>& romf
     if (!file->IsOpen())
         return Loader::ResultStatus::Error;
 
-    u32 romfs_offset = ncch_offset + (ncch_header.romfs_offset * block_size) + 0x1000;
-    u32 romfs_size = (ncch_header.romfs_size * block_size) - 0x1000;
+    const u64 romfs_offset =
+        ncch_offset + static_cast<u64>(ncch_header.romfs_offset) * block_size + 0x1000;
+    const u64 romfs_size = static_cast<u64>(ncch_header.romfs_size) * block_size - 0x1000;
 
     LOG_DEBUG(Service_FS, "RomFS offset:           0x{:08X}", romfs_offset);
     LOG_DEBUG(Service_FS, "RomFS size:             0x{:08X}", romfs_size);

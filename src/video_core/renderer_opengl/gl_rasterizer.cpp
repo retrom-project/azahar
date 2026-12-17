@@ -747,6 +747,15 @@ bool RasterizerOpenGL::Draw(bool accelerate, bool is_indexed) {
     SyncDrawState();
 
     const bool shadow_rendering = regs.framebuffer.IsShadowRendering();
+#if defined(__EMSCRIPTEN__)
+    if (shadow_rendering) {
+        // WebGL2 (GLES 3.0) lacks uimage2D atomic shadow buffers,
+        // glFramebufferParameteri, and glMemoryBarrier; skip the shadow-map
+        // write pass so geometry draws sample the unoccluded fallback.
+        vertex_batch.clear();
+        return true;
+    }
+#endif
     const bool has_stencil = regs.framebuffer.HasStencil();
 
     const bool write_color_fb = shadow_rendering || state.color_mask.red_enabled == GL_TRUE ||
@@ -851,10 +860,12 @@ bool RasterizerOpenGL::Draw(bool accelerate, bool is_indexed) {
 
     vertex_batch.clear();
 
+#if !defined(__EMSCRIPTEN__)
     if (shadow_rendering) {
         glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT | GL_SHADER_IMAGE_ACCESS_BARRIER_BIT |
                         GL_TEXTURE_UPDATE_BARRIER_BIT | GL_FRAMEBUFFER_BARRIER_BIT);
     }
+#endif
 
     return succeeded;
 }
@@ -881,13 +892,17 @@ void RasterizerOpenGL::SyncTextureUnits(const Framebuffer* framebuffer) {
         if (texture_index == 0) {
             switch (texture.config.type.Value()) {
             case TextureType::Shadow2D: {
+#if !defined(__EMSCRIPTEN__)
                 Surface& surface = res_cache.GetTextureSurface(texture);
                 surface.flags |= VideoCore::SurfaceFlagBits::ShadowMap;
                 state.image_shadow_texture_px = surface.Handle();
+#endif
                 continue;
             }
             case TextureType::ShadowCube: {
+#if !defined(__EMSCRIPTEN__)
                 BindShadowCube(texture);
+#endif
                 continue;
             }
             case TextureType::TextureCube: {

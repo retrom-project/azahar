@@ -356,7 +356,7 @@ std::size_t Z3DSWriteIOFile::ReadImpl(void* data, std::size_t length, std::size_
     return 0;
 }
 
-std::size_t Z3DSWriteIOFile::ReadAtImpl(void* data, std::size_t byte_count, std::size_t offset) {
+std::size_t Z3DSWriteIOFile::ReadAtImpl(void* data, std::size_t byte_count, u64 offset) {
     // Stubbed
     UNIMPLEMENTED();
     return 0;
@@ -488,7 +488,7 @@ struct Z3DSReadIOFile::Z3DSReadIOFileImpl {
         return result;
     }
 
-    size_t ReadAt(void* data, std::size_t length, size_t pos) {
+    size_t ReadAt(void* data, std::size_t length, u64 pos) {
         if (!m_good)
             return 0;
         // ReadAt should be thread safe, but seekable compression is not,
@@ -621,7 +621,7 @@ std::size_t Z3DSReadIOFile::ReadImpl(void* data, std::size_t length, std::size_t
     return res == std::numeric_limits<size_t>::max() ? res : (res / data_size);
 }
 
-std::size_t Z3DSReadIOFile::ReadAtImpl(void* data, std::size_t byte_count, std::size_t offset) {
+std::size_t Z3DSReadIOFile::ReadAtImpl(void* data, std::size_t byte_count, u64 offset) {
     return impl->ReadAt(data, byte_count, offset);
 }
 

@@ -860,6 +860,9 @@ void FragmentModule::WriteGas() {
 }
 
 void FragmentModule::WriteShadow() {
+#if defined(__EMSCRIPTEN__)
+    out += "discard;\n";
+#else
     out += R"(
 uint d = uint(clamp(depth, 0.0, 1.0) * float(0xFFFFFF));
 uint s = uint(combiner_output.g * float(0xFF));
@@ -885,6 +888,7 @@ do {
 } while ((old = imageAtomicCompSwap(shadow_buffer, image_coord, old, new1)) != old2);
 )";
     }
+#endif
 }
 
 void FragmentModule::WriteLogicOp() {
@@ -1490,6 +1494,21 @@ uint UpdateShadow(uint pixel, uint d, uint s) {
 
     if (config.texture.texture0_type == TexturingRegs::TextureConfig::Shadow2D ||
         config.texture.texture0_type == TexturingRegs::TextureConfig::ShadowCube) {
+#if defined(__EMSCRIPTEN__)
+        if (config.texture.texture0_type == TexturingRegs::TextureConfig::Shadow2D) {
+            out += R"(
+vec4 shadowTexture(vec2 uv, float w) {
+    return vec4(1.0);
+}
+)";
+        } else if (config.texture.texture0_type == TexturingRegs::TextureConfig::ShadowCube) {
+            out += R"(
+vec4 shadowTextureCube(vec2 uv, float w) {
+    return vec4(1.0);
+}
+)";
+        }
+#else
         out += R"(
 float CompareShadow(uint pixel, uint z) {
     uvec2 p = DecodeShadow(pixel);
@@ -1710,6 +1729,7 @@ vec4 shadowTextureCube(vec2 uv, float w) {
     )";
             }
         }
+#endif
     }
 }
 

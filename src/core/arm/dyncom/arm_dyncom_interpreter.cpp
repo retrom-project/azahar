@@ -1885,10 +1885,11 @@ ADD_INST: {
     if (inst_base->cond == ConditionCode::AL || CondPassed(cpu, inst_base->cond)) {
         add_inst* const inst_cream = (add_inst*)inst_base->component;
 
-        const u32 rn_val = CHECK_READ_REG15_WA(cpu, inst_cream->Rn);
+        const u32 rn_val = inst_cream->I ? CHECK_READ_REG15_WA(cpu, inst_cream->Rn)
+                                         : CHECK_READ_REG15(cpu, inst_cream->Rn);
         const u32 op2 = SHIFTER_OPERAND_NO_CARRY;
         const u32 res = rn_val + op2;
-        RD = res;
+        RD = (inst_cream->Rd == 15 && cpu->TFlag) ? (res & ~1u) : res;
 
         if (inst_cream->S) [[unlikely]] {
             if (inst_cream->Rd == 15) {
@@ -4073,10 +4074,11 @@ SUB_INST: {
     if (inst_base->cond == ConditionCode::AL || CondPassed(cpu, inst_base->cond)) {
         sub_inst* const inst_cream = (sub_inst*)inst_base->component;
 
-        const u32 rn_val = CHECK_READ_REG15_WA(cpu, inst_cream->Rn);
+        const u32 rn_val = inst_cream->I ? CHECK_READ_REG15_WA(cpu, inst_cream->Rn)
+                                         : CHECK_READ_REG15(cpu, inst_cream->Rn);
         const u32 op2 = SHIFTER_OPERAND_NO_CARRY;
         const u32 res = rn_val - op2;
-        RD = res;
+        RD = (inst_cream->Rd == 15 && cpu->TFlag) ? (res & ~1u) : res;
 
         if (inst_cream->S) [[unlikely]] {
             if (inst_cream->Rd == 15) {

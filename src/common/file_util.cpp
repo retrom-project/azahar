@@ -1291,7 +1291,7 @@ static std::size_t pread(int fd, void* buf, std::size_t count, uint64_t offset) 
 #define pread ::pread
 #endif
 
-std::size_t IOFile::ReadAtImpl(void* data, std::size_t byte_count, std::size_t offset) {
+std::size_t IOFile::ReadAtImpl(void* data, std::size_t byte_count, u64 offset) {
     if (!IsOpen()) {
         m_good = false;
         return std::numeric_limits<std::size_t>::max();
@@ -1306,12 +1306,14 @@ std::size_t IOFile::ReadAtImpl(void* data, std::size_t byte_count, std::size_t o
 #ifdef HAVE_LIBRETRO_VFS
     std::scoped_lock lock(m_file_pos_mutex);
     int64_t pos = filestream_tell(m_file);
-    FSEEK(m_file, offset, RETRO_VFS_SEEK_POSITION_START);
+    FSEEK(m_file, static_cast<s64>(offset), RETRO_VFS_SEEK_POSITION_START);
     int64_t rv = FREAD(data, 1, byte_count, m_file);
     FSEEK(m_file, pos, RETRO_VFS_SEEK_POSITION_START);
     return rv;
-#else
+#elif defined(_WIN32)
     return pread(fileno(m_file), data, byte_count, offset);
+#else
+    return pread(fileno(m_file), data, byte_count, static_cast<off_t>(offset));
 #endif
 }
 
@@ -1372,8 +1374,7 @@ struct CryptoIOFileImpl {
         return res;
     }
 
-    std::size_t ReadAtImpl(CryptoIOFile& f, void* data, std::size_t byte_count,
-                           std::size_t offset) {
+    std::size_t ReadAtImpl(CryptoIOFile& f, void* data, std::size_t byte_count, u64 offset) {
         std::size_t res = f.IOFile::ReadAtImpl(data, byte_count, offset);
         if (res != std::numeric_limits<std::size_t>::max() && res != 0) {
             d.Seek(offset);
@@ -1429,7 +1430,7 @@ std::size_t CryptoIOFile::ReadImpl(void* data, std::size_t length, std::size_t d
     return impl->ReadImpl(*this, data, length, data_size);
 }
 
-std::size_t CryptoIOFile::ReadAtImpl(void* data, std::size_t byte_count, std::size_t offset) {
+std::size_t CryptoIOFile::ReadAtImpl(void* data, std::size_t byte_count, u64 offset) {
     return impl->ReadAtImpl(*this, data, byte_count, offset);
 }
 
